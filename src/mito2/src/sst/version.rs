@@ -137,10 +137,18 @@ impl SstVersion {
                 .files
                 .entry(file.file_id)
                 .and_modify(|f| {
-                    if f.meta_ref() == file.as_ref() {
+                    let current = f.meta_ref();
+                    if current == file.as_ref() {
                         return;
                     }
-                    if f.meta_ref().is_index_up_to_date(&file) {
+                    // A skip-only publication keeps the same Puffin file.
+                    if current.index_version == new_index_version
+                        && current.json_path_index_skips != file.json_path_index_skips
+                    {
+                        *f = f.with_updated_index(file.clone());
+                        return;
+                    }
+                    if current.is_index_up_to_date(&file) {
                         if f.index_id().version > new_index_version {
                             common_telemetry::warn!(
                                 "Adding file with older index version, existing: {:?}, new: {:?}, retaining current index",
@@ -148,7 +156,6 @@ impl SstVersion {
                                 file
                             );
                         }
-                        let current = f.meta_ref();
                         if current.file_id() == file.file_id()
                             && current.dedup_marker_trusted != file.dedup_marker_trusted
                         {
@@ -157,6 +164,7 @@ impl SstVersion {
                             let meta = FileMeta {
                                 available_indexes: current.available_indexes.clone(),
                                 indexes: current.indexes.clone(),
+                                json_path_index_skips: current.json_path_index_skips.clone(),
                                 index_file_size: current.index_file_size,
                                 index_version: current.index_version,
                                 ..file.as_ref().clone()
@@ -458,6 +466,11 @@ mod tests {
             file_id: FileId::random(),
             index_version: 2,
             available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            json_path_index_skips: vec![crate::sst::file::JsonPathIndexSkip {
+                column_id: 1,
+                path: vec!["a".into()],
+                index_type: crate::sst::file::IndexType::InvertedIndex,
+            }],
             dedup_marker_trusted: trusted,
             ..Default::default()
         };
@@ -468,6 +481,7 @@ mod tests {
             purger,
             [FileMeta {
                 index_version: 1,
+                json_path_index_skips: Vec::new(),
                 dedup_marker_trusted: !trusted,
                 num_rows: 3,
                 ..indexed.clone()
@@ -480,6 +494,10 @@ mod tests {
         assert_eq!(!trusted, current.dedup_marker_trusted());
         assert_eq!(3, current.num_rows());
         assert_eq!(current.index_id(), old_reader.index_id());
+        assert_eq!(
+            current.meta_ref().json_path_index_skips,
+            indexed.json_path_index_skips
+        );
     }
 
     /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another

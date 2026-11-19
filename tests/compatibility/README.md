@@ -92,6 +92,14 @@ these descriptors through an OSS writer.
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
 
+The [JSON path index fixture](manifest/json_path_indexes/file-meta.json) covers the manifest
+encoding of created indexes and [skip records](../../src/mito2/src/sst/file.rs). Older manifests
+without `json_path_index_skips` decode as having no recorded skips.
+
+```shell
+cargo nextest run -p mito2 -E 'test(test_json_path_index_skips_manifest_compatibility) | test(test_json_path_file_index_metadata)'
+```
+
 ## Quick Start
 
 ```shell

@@ -21,15 +21,118 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::{ConcreteDataType, DataType};
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::JsonTypeHint;
-use datatypes::schema::FulltextOptions;
+use datatypes::schema::{FulltextBackend, FulltextOptions};
 use datatypes::vectors::{Helper, VectorRef};
 use index::target::IndexTarget;
 use snafu::{OptionExt, ResultExt};
-use store_api::metadata::RegionMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::error::{ConvertVectorSnafu, IndexOptionsSnafu, InvalidRecordBatchSnafu, Result};
+use crate::sst::file::{IndexType, JsonPathIndexSkip};
+use crate::sst::index::IndexBuildType;
+use crate::sst::index::kind::IndexKind;
 use crate::sst::parquet::format::PrimaryKeyArray;
+
+/// Returns the JSON paths requested by the target region.
+pub(crate) fn json_index_hints(
+    column: &ColumnMetadata,
+    build_type: &IndexBuildType,
+    kind: IndexKind,
+) -> Result<Vec<JsonTypeHint>> {
+    let rebuilding = matches!(
+        build_type,
+        IndexBuildType::Manual | IndexBuildType::SchemaChange
+    );
+    if !column.column_schema.data_type.is_json2() {
+        return Ok(Vec::new());
+    }
+    let current = match json_extension(column) {
+        Ok(Some(extension)) => extension,
+        Ok(None) => return Ok(Vec::new()),
+        // Flush and compaction skip unreadable JSON hints for inverted and bloom indexes.
+        Err(_) if !rebuilding && matches!(kind, IndexKind::Inverted | IndexKind::Bloom) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(current.metadata().json_settings().type_hints().to_vec())
+}
+
+/// Finds configured JSON path indexes that cannot be built from the physical schema
+/// of a batch read without nested projection.
+pub(super) fn json_path_index_skips(
+    metadata: &RegionMetadata,
+    schema: &arrow_schema::Schema,
+) -> Vec<JsonPathIndexSkip> {
+    let mut skips = Vec::new();
+    for column in &metadata.column_metadatas {
+        if !column.column_schema.data_type.is_json2() {
+            continue;
+        }
+        // The planner handles malformed hints according to the build mode.
+        let Ok(Some(extension)) = json_extension(column) else {
+            continue;
+        };
+        for hint in extension.metadata().json_settings().type_hints() {
+            let fulltext_enabled = hint
+                .fulltext_index
+                .as_ref()
+                .is_some_and(|options| options.enable);
+            if !hint.inverted_index && hint.skipping_index.is_none() && !fulltext_enabled {
+                continue;
+            }
+            let root = schema.field_with_name(&column.column_schema.name).ok();
+            let leaf = root.and_then(|field| {
+                hint.path.iter().try_fold(field.data_type(), |ty, key| {
+                    let arrow_schema::DataType::Struct(fields) = ty else {
+                        return None;
+                    };
+                    fields.find(key).map(|(_, field)| field.data_type())
+                })
+            });
+            let missing = leaf.is_none();
+            for (index_type, skip) in [
+                (IndexType::InvertedIndex, missing && hint.inverted_index),
+                (
+                    IndexType::BloomFilterIndex,
+                    missing && hint.skipping_index.is_some(),
+                ),
+                (
+                    IndexType::FulltextIndex,
+                    fulltext_enabled && leaf.is_none_or(|ty| !ty.is_string()),
+                ),
+            ] {
+                if skip {
+                    skips.push(JsonPathIndexSkip {
+                        column_id: column.column_id,
+                        path: hint.path.clone(),
+                        index_type,
+                    });
+                }
+            }
+        }
+    }
+    skips
+}
+
+fn json_extension(column: &ColumnMetadata) -> Result<Option<Json2ExtensionType>> {
+    column
+        .column_schema
+        .extension_type::<Json2ExtensionType>()
+        .with_context(|_| IndexOptionsSnafu {
+            column_name: column.column_schema.name.clone(),
+        })
+}
+
+pub(super) fn compatible_fulltext_options(
+    expected: &FulltextOptions,
+    actual: &FulltextOptions,
+) -> bool {
+    expected.backend == actual.backend
+        && expected.case_sensitive == actual.case_sensitive
+        && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
+}
 
 /// Extracts leaf values for a JSON type hint at the given path.
 ///
@@ -38,7 +141,7 @@ use crate::sst::parquet::format::PrimaryKeyArray;
 ///
 /// # Details
 ///
-/// The caller guarantees that the materialized leaf type matches the type hint.
+/// The returned vector retains the physical type of the materialized leaf.
 ///
 /// JSON2 builders propagate ancestor nulls to child arrays. SST reads and schema
 /// adaptation preserve this invariant, so no ancestor null bitmap merging is needed.
@@ -256,6 +359,77 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
+
+    #[test]
+    fn test_rebuild_skips_only_configured_indexes() {
+        use arrow_schema::{DataType as ArrowType, Schema};
+        use datatypes::extension::json::JsonMetadata;
+        use datatypes::json::JsonSettings;
+        use datatypes::types::json_type::JsonNativeType;
+
+        let path_hint = |parent: &str| JsonTypeHint {
+            path: vec![parent.into(), "leaf".into()],
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: true,
+            skipping_index: None,
+            fulltext_index: None,
+        };
+        let mut missing = path_hint("missing");
+        missing.skipping_index = Some(Default::default());
+        let mut non_string = path_hint("non_string");
+        non_string.data_type = ConcreteDataType::string_datatype();
+        non_string.fulltext_index = Some(FulltextOptions {
+            enable: true,
+            ..Default::default()
+        });
+        let mut unindexed = path_hint("unindexed");
+        unindexed.inverted_index = false;
+        let hints = vec![
+            path_hint("valid"),
+            missing,
+            path_hint("wrong_type"),
+            path_hint("scalar_parent"),
+            non_string,
+            unindexed,
+        ];
+        let mut metadata = crate::test_util::sst_util::sst_region_metadata();
+        let column = &mut metadata.column_metadatas[2];
+        column.column_schema.data_type = ConcreteDataType::json2(JsonNativeType::object());
+        column
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                JsonSettings::try_new(hints, Some(0)).unwrap(),
+            ))));
+        let nested = |key: &str, ty| ArrowType::Struct(vec![Field::new(key, ty, true)].into());
+        let root = ArrowType::Struct(
+            vec![
+                Field::new("valid", nested("leaf", ArrowType::Int64), true),
+                Field::new("missing", nested("other", ArrowType::Int64), true),
+                Field::new("wrong_type", nested("leaf", ArrowType::Boolean), true),
+                Field::new("scalar_parent", ArrowType::Int64, true),
+                Field::new("non_string", nested("leaf", ArrowType::Int64), true),
+            ]
+            .into(),
+        );
+        let schema = Schema::new(vec![Field::new(&column.column_schema.name, root, true)]);
+        let column_id = column.column_id;
+        let skips = json_path_index_skips(&metadata, &schema);
+        let expected = [
+            ("missing", IndexType::InvertedIndex),
+            ("missing", IndexType::BloomFilterIndex),
+            ("scalar_parent", IndexType::InvertedIndex),
+            ("non_string", IndexType::FulltextIndex),
+        ];
+        assert_eq!(skips.len(), expected.len());
+        for (parent, index_type) in expected {
+            let path = path_hint(parent).path;
+            assert!(
+                skips
+                    .iter()
+                    .any(|skip| skip.matches(column_id, &path, index_type))
+            );
+        }
+    }
 
     #[test]
     fn test_fulltext_target_options_requires_string_column() {

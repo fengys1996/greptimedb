@@ -492,6 +492,7 @@ mod tests {
     use crate::metrics::CACHE_BYTES;
     use crate::read::BatchColumn;
     use crate::sst::file::{RegionFileId, RegionIndexId};
+    use crate::sst::index::handler::IndexCreator;
     use crate::sst::index::inverted_index::applier::InvertedIndexApplier;
     use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
@@ -773,9 +774,11 @@ mod tests {
             );
             let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
             let mut writer = manager.writer(&index_id).await.unwrap();
-            let (rows, bytes) = creator.finish(&mut writer).await.unwrap();
-            assert_eq!(rows, 4);
-            assert!(bytes > 0);
+            let entries = IndexCreator::finish(&mut creator, &mut writer)
+                .await
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].target, target);
             writer.finish().await.unwrap();
             let reader = manager.reader(&index_id).await.unwrap();
             let blob = reader

@@ -279,7 +279,11 @@ impl IndexRegistry {
         err: BoxedError,
         failure: &mut Option<Arc<Error>>,
     ) {
-        if handler.kinds().iter().all(|kind| kind.is_builtin()) && cfg!(any(test, feature = "test"))
+        if matches!(
+            context.build_type,
+            IndexBuildType::Flush | IndexBuildType::Compact
+        ) && handler.kinds().iter().all(|kind| kind.is_builtin())
+            && cfg!(any(test, feature = "test"))
         {
             panic!(
                 "Failed to prepare built-in index, region_id: {}, err: {err}",

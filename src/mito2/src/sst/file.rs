@@ -409,6 +409,9 @@ pub struct FileMeta {
     /// Therefore, defaulting this `indexes` field to an empty list during deserialization is a
     /// reasonable and necessary step to ensure column information consistency.
     pub indexes: Vec<ColumnIndexMetadata>,
+    /// JSON path indexes skipped during rebuild; see [`JsonPathIndexSkip`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// Size of the index file.
     pub index_file_size: u64,
     /// Version of the index file.
@@ -546,6 +549,9 @@ impl Debug for FileMeta {
                 "max_row_group_decoded_size",
                 &ReadableSize(self.max_row_group_decoded_size),
             );
+        if !self.json_path_index_skips.is_empty() {
+            debug_struct.field("json_path_index_skips", &self.json_path_index_skips);
+        }
         if self.exists_index() {
             debug_struct
                 .field("available_indexes", &self.available_indexes)
@@ -608,6 +614,34 @@ pub enum IndexType {
     MgIndex,
 }
 
+/// A JSON path index declared in region metadata but not built on this SST
+/// because its physical schema cannot support it. Transient build failures are
+/// not recorded here.
+///
+/// Each record matches one `(column_id, path, index_type)`. For example, if
+/// `payload.user.id` has an inverted index configured but exists only in the SST's
+/// JSON remainder, record `payload`'s column ID, `["user", "id"]`, and
+/// [`IndexType::InvertedIndex`]. This record does not cover a bloom filter index
+/// added later on the same path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JsonPathIndexSkip {
+    pub column_id: ColumnId,
+    pub path: Vec<String>,
+    pub index_type: IndexType,
+}
+
+impl JsonPathIndexSkip {
+    /// Returns whether this skip identifies exactly the given index.
+    pub(crate) fn matches(
+        &self,
+        column_id: ColumnId,
+        path: &[String],
+        index_type: IndexType,
+    ) -> bool {
+        self.column_id == column_id && self.path == path && self.index_type == index_type
+    }
+}
+
 /// Metadata of indexes created for a specific column in an SST file.
 ///
 /// This structure tracks which index types have been successfully created for a column.
@@ -622,7 +656,10 @@ pub enum IndexType {
 pub struct ColumnIndexMetadata {
     /// The column ID this index metadata applies to.
     pub column_id: ColumnId,
-    /// List of index types that have been successfully created for this column.
+    /// Path segments within the root JSON column. Absent for a whole-column index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_path: Option<Vec<String>>,
+    /// Index types successfully created for this column or path.
     pub created_indexes: IndexTypes,
     /// Version of the column's fulltext bloom index. `0` means not recorded: the column
     /// has no bloom index, or its index is the legacy format, which `ssts_index_meta`
@@ -824,6 +861,7 @@ impl FileMeta {
         let id_to_indexes = self
             .indexes
             .iter()
+            .filter(|index| index.json_path.is_none())
             .map(|index| (index.column_id, index))
             .collect::<std::collections::HashMap<_, _>>();
         let inverted_options = &index_options.inverted_index;
@@ -2110,6 +2148,32 @@ mod tests {
     }
 
     #[test]
+    fn test_json_path_index_skips_manifest_compatibility() {
+        let legacy: FileMeta = serde_json::from_str("{}").unwrap();
+        assert!(legacy.json_path_index_skips.is_empty());
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("json_path_index_skips")
+                .is_none()
+        );
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/json_path_indexes/file-meta.json"
+        ))
+        .unwrap();
+        let file: FileMeta = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(file.json_path_index_skips.len(), 3);
+        assert_eq!(
+            serde_json::to_value(file).unwrap()["json_path_index_skips"],
+            fixture["json_path_index_skips"]
+        );
+        assert!(
+            serde_json::from_str::<JsonPathIndexSkip>(r#"{"column_id":7,"path":["x"]}"#).is_err()
+        );
+    }
+
+    #[test]
     fn test_file_meta_preserve_row_sequence_serde() {
         let file_meta = FileMeta {
             preserve_row_sequence: true,
@@ -2254,6 +2318,10 @@ mod tests {
         let region_meta = vec![new_column_meta(1, "tag1", true, false, false)];
         assert!(file_meta.is_index_consistent_with_region(&region_meta, &IndexOptions::default()));
 
+        // An index on a path cannot satisfy the parent column's index requirement.
+        file_meta.indexes[0].json_path = Some(vec!["a".into()]);
+        assert!(!file_meta.is_index_consistent_with_region(&region_meta, &IndexOptions::default()));
+
         // Case 2: Superset match. File has more indexes than required.
         file_meta.indexes = vec![ColumnIndexMetadata {
             column_id: 1,
@@ -2352,6 +2420,7 @@ mod tests {
                 column_id: 1,
                 created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
                 fulltext_bloom_version,
+                json_path: None,
             }],
             ..Default::default()
         };

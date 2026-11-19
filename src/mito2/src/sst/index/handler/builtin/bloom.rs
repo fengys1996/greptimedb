@@ -27,7 +27,7 @@ use crate::read::Batch;
 use crate::sst::file::FileMeta;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, column_target_id, normalize_entries, target_column_id,
+    builtin_is_current, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
@@ -94,23 +94,43 @@ impl PlannedIndex for BloomPlan {
         &self.entries
     }
 
+    fn has_json_path_targets(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|(target, _)| matches!(target, IndexTarget::JsonPath(_)))
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|(target, _)| context.can_build_target(target, IndexKind::Bloom))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
         BloomFilterIndexer::new_with_targets(
             context.output.file_id(),
             context.metadata,
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
         .map_err(BoxedError::new)
     }
 
     fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        builtin_is_current(file, context)
+        builtin_is_current(
+            file,
+            context,
+            IndexKind::Bloom,
+            self.targets.iter().map(|(target, _)| (target, 0)),
+        )
     }
 }
 
@@ -130,27 +150,18 @@ impl IndexCreator for BloomFilterIndexer {
         &mut self,
         writer: &mut SstPuffinWriter,
     ) -> Result<Vec<CompletedEntry>, BoxedError> {
-        let mut columns: Vec<_> = Self::indexed_targets(self)
-            .filter_map(column_target_id)
-            .map(Some)
+        let entries = Self::indexed_targets(self)
+            .map(|target| CompletedEntry {
+                target: target.clone(),
+                kind: IndexKind::Bloom,
+                format_version: 0,
+            })
             .collect();
         let (_, bytes) = Self::finish(self, writer).await.map_err(BoxedError::new)?;
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        if columns.is_empty() {
-            columns.push(None);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        Ok(columns
-            .into_iter()
-            .map(|column_id| CompletedEntry {
-                column_id,
-                kind: IndexKind::Bloom,
-                format_version: 0,
-            })
-            .collect())
+        Ok(entries)
     }
 
     async fn abort(&mut self) -> Result<(), BoxedError> {

@@ -63,6 +63,8 @@ pub struct PlanContext<'a> {
 
 /// Inputs for constructing all of one handler's indexes in a single output file.
 pub struct BuildContext<'a> {
+    /// Configured JSON path indexes that the SST's physical schema cannot support.
+    pub json_path_index_skips: &'a [crate::sst::file::JsonPathIndexSkip],
     /// Shared output schema.
     pub metadata: &'a RegionMetadataRef,
     /// Physical output index identity.
@@ -87,6 +89,18 @@ pub struct BuildContext<'a> {
     pub row_group_size: Option<usize>,
     /// Exact row count when rebuilding an existing SST; unknown for compaction outputs.
     pub output_rows: Option<u64>,
+}
+
+impl BuildContext<'_> {
+    pub(super) fn can_build_target(&self, target: &IndexTarget, kind: IndexKind) -> bool {
+        let IndexTarget::JsonPath(path) = target else {
+            return true;
+        };
+        !self
+            .json_path_index_skips
+            .iter()
+            .any(|skip| skip.matches(path.column_id(), path.path(), kind.index_type()))
+    }
 }
 
 /// Shared plugin installed by the embedding application.
@@ -122,6 +136,11 @@ pub trait PlannedIndex: Send + Sync + Debug {
 
     /// Requested column formats. Every entry kind must belong to this plan.
     fn entries(&self) -> &[PlanEntry];
+
+    /// Whether this plan needs materialized JSON fields when rebuilding an existing SST.
+    fn has_json_path_targets(&self) -> bool {
+        false
+    }
 
     /// Prepares input reuse before any output batch is consumed.
     async fn build(

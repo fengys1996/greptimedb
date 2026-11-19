@@ -1015,10 +1015,13 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, &self.file_handle.meta_ref().indexes)
+            else {
                 continue;
             };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
+            let predicate_key = index_applier
+                .result_cache_key(requests.clone(), self.file_handle.meta_ref().index_version);
             // Fast path: return early if the result is in the cache.
             let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
@@ -1276,10 +1279,13 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, &self.file_handle.meta_ref().indexes)
+            else {
                 continue;
             };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
+            let predicate_key = index_applier
+                .result_cache_key(requests.clone(), self.file_handle.meta_ref().index_version);
             // Fast path: return early if the result is in the cache.
             let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()

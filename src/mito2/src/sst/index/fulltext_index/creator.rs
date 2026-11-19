@@ -17,18 +17,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use api::v1::SemanticType;
-use arrow_schema::extension::ExtensionType;
 use common_telemetry::warn;
 use datatypes::arrow::array::{Array, LargeStringArray, StringArray};
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::extension::json::Json2ExtensionType;
-use datatypes::schema::{FulltextAnalyzer, FulltextBackend};
+use datatypes::schema::FulltextBackend;
 use datatypes::vectors::VectorRef;
 use index::fulltext_index::create::{
     BloomFilterFulltextIndexCreator, FulltextIndexCreator, TantivyFulltextIndexCreator,
 };
-use index::fulltext_index::{Analyzer, Config};
 use index::target::IndexTarget;
 use puffin::blob_metadata::CompressionCodec;
 use puffin::puffin_manager::PutOptions;
@@ -42,11 +39,13 @@ use crate::error::{
     OperateAbortedIndexSnafu, Result,
 };
 use crate::read::Batch;
-use crate::sst::index::column::extract_json_type_hint_values;
+use crate::sst::index::column::{extract_json_type_hint_values, json_index_hints};
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
+
 use crate::sst::index::intermediate::{
     IntermediateLocation, IntermediateManager, TempFileProvider,
 };
+use crate::sst::index::kind::IndexKind;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::{ByteCount, RowCount, Statistics};
 use crate::sst::index::{IndexBuildType, TYPE_FULLTEXT_INDEX};
@@ -122,14 +121,7 @@ impl FulltextIndexer {
             // in the same column use separate intermediate directories.
             let intm_path = intermediate_manager.fulltext_path(region_id, sst_file_id, column_id);
 
-            let config = Config {
-                analyzer: match options.analyzer {
-                    FulltextAnalyzer::English => Analyzer::English,
-                    FulltextAnalyzer::Chinese => Analyzer::Chinese,
-                },
-                case_sensitive: options.case_sensitive,
-            };
-
+            let config = super::fulltext_config(&options);
             let inner = match options.backend {
                 FulltextBackend::Tantivy => {
                     let creator = TantivyFulltextIndexCreator::new(&intm_path, config, mem_limit)
@@ -198,32 +190,19 @@ impl FulltextIndexer {
         if let Some(options) = options.filter(|options| options.enable) {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
-        // Only flush and compaction builds collect JSON targets; manual and schema-change
-        // rebuilds skip them because existing SSTs may not materialize the current hints.
-        // FIXME: Rebuilds replace the whole Puffin file and can drop existing JSON path indexes.
-        if matches!(build_type, IndexBuildType::Flush | IndexBuildType::Compact)
-            && column.column_schema.data_type.is_json2()
-            && let Some(extension) = column
-                .column_schema
-                .extension_type::<Json2ExtensionType>()
-                .context(IndexOptionsSnafu {
-                    column_name: &column.column_schema.name,
-                })?
-        {
-            for hint in extension.metadata().json_settings().type_hints() {
-                let Some(options) = hint.fulltext_index.as_ref().filter(|o| o.enable) else {
-                    continue;
-                };
-                match IndexTarget::new_json_path(column.column_id, hint.path.clone()) {
-                    Ok(target) => targets.push((target, options.clone())),
-                    Err(err) => {
-                        warn!(
-                            err;
-                            "Skip invalid JSON fulltext index target, column_id: {}, path: {:?}",
-                            column.column_id,
-                            hint.path
-                        );
-                    }
+        for hint in json_index_hints(column, build_type, IndexKind::Fulltext)? {
+            let Some(options) = hint.fulltext_index.filter(|o| o.enable) else {
+                continue;
+            };
+            match IndexTarget::new_json_path(column.column_id, hint.path.clone()) {
+                Ok(target) => targets.push((target, options)),
+                Err(err) => {
+                    warn!(
+                        err;
+                        "Skip invalid JSON fulltext index target, column_id: {}, path: {:?}",
+                        column.column_id,
+                        hint.path
+                    );
                 }
             }
         }
@@ -676,7 +655,7 @@ mod tests {
                         )
                         .await
                         .unwrap()
-                        .is_none()
+                        .is_some()
                     );
                 }
                 let mut creator = FulltextIndexer::new(
@@ -760,9 +739,21 @@ mod tests {
                 let index_id =
                     RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
                 let mut writer = puffin.writer(&index_id).await.unwrap();
-                let (rows, bytes) = creator.finish(&mut writer).await.unwrap();
-                assert_eq!(rows, 4);
-                assert!(bytes > 0);
+                let entries =
+                    crate::sst::index::handler::IndexCreator::finish(&mut creator, &mut writer)
+                        .await
+                        .unwrap();
+                assert_eq!(entries.len(), hints.len());
+                for hint in &hints {
+                    let target = IndexTarget::new_json_path(1, hint.path.clone()).unwrap();
+                    let entry = entries.iter().find(|entry| entry.target == target).unwrap();
+                    let expected_version = if backend == FulltextBackend::Bloom {
+                        u32::from(crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION)
+                    } else {
+                        0
+                    };
+                    assert_eq!(entry.format_version, expected_version);
+                }
                 writer.finish().await.unwrap();
                 let cache = Arc::new(
                     crate::cache::index::bloom_filter_index::BloomFilterIndexCache::new(
@@ -806,7 +797,7 @@ mod tests {
                         &metadata,
                     )
                     .with_bloom_filter_cache(Some(cache.clone()));
-                    let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
+                    let requests = applier.compatible_requests_for_sst(&metadata, &[]).unwrap();
                     assert_eq!(requests.len(), 1);
                     for change in 0..3 {
                         let mut changed_hints = hints.to_vec();
@@ -832,13 +823,16 @@ mod tests {
                                 ),
                             )));
                         assert_eq!(
-                            applier.compatible_requests_for_sst(&changed).is_some(),
+                            applier.compatible_requests_for_sst(&changed, &[]).is_some(),
                             change == 0 && backend == FulltextBackend::Bloom,
                         );
                     }
                     assert!(
                         applier
-                            .compatible_requests_for_sst(&mock_region_metadata(backend.clone()))
+                            .compatible_requests_for_sst(
+                                &mock_region_metadata(backend.clone()),
+                                &[]
+                            )
                             .is_none()
                     );
                     for _ in 0..2 {
@@ -1119,7 +1113,7 @@ mod tests {
             );
 
             let requests = applier
-                .compatible_requests_for_sst(&region_metadata)
+                .compatible_requests_for_sst(&region_metadata, &[])
                 .unwrap();
             let backend = backend.clone();
             async move {
