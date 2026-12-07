@@ -193,7 +193,7 @@ impl CompletedEntry {
     fn validate(&self) -> Result<()> {
         if matches!(self.target, IndexTarget::JsonPath(_)) && !self.kind.is_builtin() {
             return InvalidConfigSnafu {
-                reason: "extension index completion requires a column id".to_string(),
+                reason: "extension indexes do not support JSON path targets".to_string(),
             }
             .fail();
         }
@@ -550,13 +550,13 @@ impl IndexerBuilder for IndexerBuilderImpl {
         index_version: u64,
         row_group_size: Option<usize>,
     ) -> Indexer {
-        self.build_with_skips(region_file_id, index_version, row_group_size, &[])
+        self.build_with_json_path_skips(region_file_id, index_version, row_group_size, &[])
             .await
     }
 }
 
 impl IndexerBuilderImpl {
-    async fn build_with_skips(
+    async fn build_with_json_path_skips(
         &self,
         region_file_id: RegionFileId,
         index_version: u64,
@@ -1175,7 +1175,7 @@ impl IndexBuildTask {
         }
         let mut indexer = self
             .indexer_builder
-            .build_with_skips(region_file_id, new_index_version, None, &skips)
+            .build_with_json_path_skips(region_file_id, new_index_version, None, &skips)
             .await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
         if indexer.is_empty() {
