@@ -1088,7 +1088,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
     }
     let sync_columns = RegionAlterRequest {
         kind: AlterKind::SyncColumns {
-            column_metadatas: columns,
+            column_metadatas: columns.clone(),
         },
     };
     if !missing_path_index {
@@ -1218,8 +1218,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             .handle_request(region_id, RegionRequest::Alter(sync_columns))
             .await
             .unwrap();
-        // The remaining hints cannot be built from this SST. Repeating the
-        // request must succeed without publishing another Puffin generation.
+        // Discover skips and rebuild the targets that can still be built.
         footer_reads.store(0, Ordering::Relaxed);
         engine
             .handle_request(
@@ -1230,7 +1229,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             .unwrap();
         assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
         let repeated = current_file_metas(&engine, region_id).await.remove(0);
-        assert_eq!(repeated.index_version, after.index_version);
+        assert!(repeated.index_version > after.index_version);
         assert_eq!(repeated.json_path_index_skips.len(), 11);
         for name in ["extra", "changed_type", "changed_options", "number"] {
             let path = [name.to_string()];
@@ -1277,6 +1276,48 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         .await
         .unwrap();
     assert_eq!(footer_reads.load(Ordering::Relaxed), 0);
+
+    if missing_path_index {
+        // When none of the planned targets can be built, publish only the skips.
+        let mut expected = current_file_metas(&engine, region_id).await.remove(0);
+        columns[1]
+            .column_schema
+            .with_extension_type(&extension(vec![hint("not_materialized")]));
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: columns,
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        for expected_reads in [1, 0] {
+            footer_reads.store(0, Ordering::Relaxed);
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(footer_reads.load(Ordering::Relaxed), expected_reads);
+        }
+        expected.json_path_index_skips = [
+            IndexType::InvertedIndex,
+            IndexType::BloomFilterIndex,
+            IndexType::FulltextIndex,
+        ]
+        .map(|index_type| crate::sst::file::JsonPathIndexSkip {
+            column_id,
+            path: vec!["not_materialized".into()],
+            index_type,
+        })
+        .into();
+        assert_eq!(current_file_metas(&engine, region_id).await, [expected]);
+    }
 }
 
 #[tokio::test]

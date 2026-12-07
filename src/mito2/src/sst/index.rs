@@ -1118,7 +1118,7 @@ impl IndexBuildTask {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Builds a replacement index file, scanning data only when a creator needs rows.
+    /// Detects unsupported JSON path targets and builds indexes for the remaining targets.
     async fn create_index(
         &self,
         region_file_id: RegionFileId,
@@ -1151,48 +1151,15 @@ impl IndexBuildTask {
                 &self.target_region_metadata,
                 batch.schema().as_ref(),
             );
-            if !skips.is_empty() && skips != self.source.file_meta.json_path_index_skips {
-                let mut observed = self.source.file_meta.clone();
-                observed.json_path_index_skips = skips.clone();
-                let invalidates_index = skips.iter().any(|skip| {
-                    observed.indexes.iter().any(|index| {
-                        index.json_path.as_ref().is_some_and(|path| {
-                            index
-                                .created_indexes
-                                .iter()
-                                .any(|ty| skip.matches(index.column_id, path, *ty))
-                        })
-                    })
-                });
-                if !invalidates_index
-                    && self.indexes_are_current(&observed)
-                    && (self.reason != IndexBuildType::SchemaChange || !observed.exists_index())
-                {
-                    let report = self.commit_index(region_file_id, observed, None).await?;
-                    return Ok(ControlFlow::Break(report));
-                }
-            }
         }
         let mut indexer = self
             .indexer_builder
             .build_with_json_path_skips(region_file_id, new_index_version, None, &skips)
             .await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
+        let skips_changed = skips != self.source.file_meta.json_path_index_skips;
         if indexer.is_empty() {
-            // A successful empty plan can retire older indexes. When every planned JSON
-            // target is skipped, verify the proposed empty generation before publishing it.
-            let all_skipped = !skips.is_empty() && indexer.discarded().is_empty() && {
-                let mut empty = self.source.file_meta.clone();
-                empty.indexes.clear();
-                empty.available_indexes.clear();
-                empty.json_path_index_skips = skips.clone();
-                self.indexer_builder
-                    .plan()
-                    .entries()
-                    .all(|entry| entry.kind.is_builtin())
-                    && self.indexes_are_current(&empty)
-            };
-            if self.can_remove_all_indexes() || all_skipped {
+            if self.can_remove_all_indexes() || skips_changed {
                 return Ok(ControlFlow::Continue((
                     indexer,
                     IndexOutput::default(),
@@ -1238,23 +1205,10 @@ impl IndexBuildTask {
                 region_id: self.region_id,
             });
         }
-        if output.file_size == 0 {
+        if output.file_size == 0 && !skips_changed {
             return Ok(ControlFlow::Break(self.aborted("No index was created")));
         }
         Ok(ControlFlow::Continue((indexer, output, skips)))
-    }
-
-    fn indexes_are_current(&self, file: &FileMeta) -> bool {
-        let context = handler::PlanContext {
-            metadata: &self.target_region_metadata,
-            index_options: &self.index_options,
-            build_type: self.reason.clone(),
-            existing_indexes: &file.indexes,
-        };
-        self.indexer_builder
-            .registry
-            .plan(&context)
-            .is_current(file, &context)
     }
 
     /// Aborts a failed replacement before propagating the rebuild error.
@@ -1341,7 +1295,7 @@ impl IndexBuildTask {
                 })
     }
 
-    /// Uploads the index files and commits them to the manifest.
+    /// Commits the build result, uploading a replacement Puffin if one was built.
     async fn publish(
         &self,
         region_file_id: RegionFileId,
@@ -1349,6 +1303,13 @@ impl IndexBuildTask {
         new_index_version: u64,
         skips: Vec<JsonPathIndexSkip>,
     ) -> Result<IndexBuildReport> {
+        if index_output.file_size == 0 && skips != self.source.file_meta.json_path_index_skips {
+            // Record skips for future rebuilds without retiring the current Puffin.
+            let mut updated = self.source.file_meta.clone();
+            updated.json_path_index_skips = skips;
+            return self.commit_index(region_file_id, updated, None).await;
+        }
+
         // Use the same file_id but with new version for index file.
         self.maybe_upload_index_file(
             index_output.clone(),
