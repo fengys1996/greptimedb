@@ -1016,7 +1016,9 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         let mut number = hint("number");
         number.data_type = ConcreteDataType::int64_datatype();
         number.fulltext_index = None;
-        original_hints.extend([hint("changed_type"), changed_options, number]);
+        let mut child = hint("extra");
+        child.path.push("child".into());
+        original_hints.extend([hint("changed_type"), changed_options, number, child]);
     }
     request.column_metadatas[1]
         .column_schema
@@ -1028,7 +1030,13 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    let json = serde_json::json!({"message":"hello","extra":"in remainder","changed_type":"42","changed_options":"test","number":42});
+    let json = serde_json::json!({
+        "message": "hello",
+        "extra": {"child": "value"},
+        "changed_type": "42",
+        "changed_options": "test",
+        "number": 42
+    });
     put_rows(
         &engine,
         region_id,
@@ -1062,9 +1070,14 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         );
     } else {
         assert_eq!(path_index.created_indexes.len(), 3);
+        let child_path = ["extra".to_string(), "child".to_string()];
+        assert!(before.indexes.iter().any(|idx| {
+            idx.json_path.as_deref() == Some(child_path.as_slice())
+                && idx.created_indexes.contains(&IndexType::InvertedIndex)
+        }));
     }
 
-    // The new hint refers to data in the remainder of the original SST.
+    // The new string hint for `extra` targets an object in the old SST (or its remainder).
     let mut changed_type = hint("changed_type");
     changed_type.data_type = ConcreteDataType::int64_datatype();
     changed_type.fulltext_index = None;
@@ -1249,7 +1262,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             }
         }
     } else {
-        // `extra` is not materialized; `number` is materialized as a non-string leaf.
+        // The SST stores `extra` as a struct and `number` as an integer.
         let expected = [
             ("extra", IndexType::InvertedIndex),
             ("extra", IndexType::BloomFilterIndex),

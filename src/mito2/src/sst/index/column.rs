@@ -91,12 +91,16 @@ pub(super) fn json_path_index_skips(
                     fields.find(key).map(|(_, field)| field.data_type())
                 })
             });
-            let missing = leaf.is_none();
+            // An older SST may store an object or array at a path now hinted as a scalar.
+            let scalar_missing = leaf.is_none_or(|ty| ty.is_nested());
             for (index_type, skip) in [
-                (IndexType::InvertedIndex, missing && hint.inverted_index),
+                (
+                    IndexType::InvertedIndex,
+                    scalar_missing && hint.inverted_index,
+                ),
                 (
                     IndexType::BloomFilterIndex,
-                    missing && hint.skipping_index.is_some(),
+                    scalar_missing && hint.skipping_index.is_some(),
                 ),
                 (
                     IndexType::FulltextIndex,
