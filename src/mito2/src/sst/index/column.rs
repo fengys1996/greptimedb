@@ -21,7 +21,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::{ConcreteDataType, DataType};
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::JsonTypeHint;
-use datatypes::schema::{FulltextBackend, FulltextOptions};
+use datatypes::schema::FulltextOptions;
 use datatypes::vectors::{Helper, VectorRef};
 use index::target::IndexTarget;
 use snafu::{OptionExt, ResultExt};
@@ -123,15 +123,6 @@ fn json_extension(column: &ColumnMetadata) -> Result<Option<Json2ExtensionType>>
         .with_context(|_| IndexOptionsSnafu {
             column_name: column.column_schema.name.clone(),
         })
-}
-
-pub(super) fn compatible_fulltext_options(
-    expected: &FulltextOptions,
-    actual: &FulltextOptions,
-) -> bool {
-    expected.backend == actual.backend
-        && expected.case_sensitive == actual.case_sensitive
-        && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
 }
 
 /// Extracts leaf values for a JSON type hint at the given path.

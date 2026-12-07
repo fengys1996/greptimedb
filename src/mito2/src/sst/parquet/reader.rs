@@ -1013,12 +1013,13 @@ impl ParquetReaderBuilder {
         } else {
             &self.fulltext_index_appliers[..]
         };
+        let index_id = self.file_handle.index_id();
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
             let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
                 continue;
             };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
+            let predicate_key = PredicateKey::new_fulltext_fine(requests.clone(), index_id);
             // Fast path: return early if the result is in the cache.
             let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
@@ -1035,7 +1036,7 @@ impl ParquetReaderBuilder {
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let apply_res = index_applier
                 .apply_fine(
-                    self.file_handle.index_id(),
+                    index_id,
                     Some(file_size_hint),
                     &requests,
                     metrics.fulltext_index_apply_metrics.as_mut(),

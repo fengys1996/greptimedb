@@ -22,11 +22,12 @@ use index::inverted_index::search::predicate::{Predicate, RangePredicate};
 use index::target::IndexTarget;
 use prometheus::IntGauge;
 use snafu::IntoError;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, IndexVersion, RegionId};
 
 use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
+use crate::sst::file::RegionIndexId;
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextQuery, FulltextRequest, FulltextTerm,
 };
@@ -287,6 +288,24 @@ impl PredicateKey {
         Self::Fulltext(FulltextIndexKey::new(predicates))
     }
 
+    /// Keys exact JSON path results to the Puffin generation. An in-flight scan can
+    /// cache results from the old index even after rebuild publication evicts them.
+    pub(crate) fn new_fulltext_fine(
+        predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
+        index_id: RegionIndexId,
+    ) -> Self {
+        let mut key = FulltextIndexKey::new(predicates);
+        if key
+            .predicates
+            .keys()
+            .any(|target| matches!(target, IndexTarget::JsonPath(_)))
+        {
+            // The outer cache key includes FileId; copied SSTs can share it across regions.
+            key.generation = Some((index_id.region_id(), index_id.version));
+        }
+        Self::Fulltext(key)
+    }
+
     /// Creates a new bloom filter key.
     pub fn new_bloom(predicates: Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>) -> Self {
         Self::Bloom(BloomFilterKey::new(predicates))
@@ -317,6 +336,7 @@ impl PredicateKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FulltextIndexKey {
     predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
+    generation: Option<(RegionId, IndexVersion)>,
     mem_usage: usize,
 }
 
@@ -348,6 +368,7 @@ impl FulltextIndexKey {
             .sum();
         Self {
             predicates,
+            generation: None,
             mem_usage,
         }
     }
@@ -447,6 +468,7 @@ mod tests {
     use index::inverted_index::search::predicate::Range;
 
     use super::*;
+    use crate::sst::file::RegionFileId;
 
     #[tokio::test]
     async fn test_inverted_cache_separates_json_paths() {
@@ -470,6 +492,48 @@ mod tests {
             .await;
         assert!(cache.get(&a, file).await.is_some());
         assert!(cache.get(&b, file).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_exact_json_fulltext_cache_separates_puffin_versions() {
+        let request = FulltextRequest {
+            queries: vec![FulltextQuery("error".into())],
+            ..Default::default()
+        };
+        let json = Arc::new(BTreeMap::from([(
+            IndexTarget::new_json_path(1, vec!["message".into()]).unwrap(),
+            request.clone(),
+        )]));
+        let file = FileId::random();
+        let region_file = RegionFileId::new(RegionId::new(1, 1), file);
+        let copied_file = RegionFileId::new(RegionId::new(1, 2), file);
+        let old = PredicateKey::new_fulltext_fine(json.clone(), RegionIndexId::new(region_file, 0));
+        let new_id = RegionIndexId::new(region_file, 1);
+        let new = PredicateKey::new_fulltext_fine(json.clone(), new_id);
+        let copied =
+            PredicateKey::new_fulltext_fine(json.clone(), RegionIndexId::new(copied_file, 0));
+        let cache = IndexResultCache::new(10000);
+
+        // An old scan can fill its result after rebuild invalidates the SST's entries.
+        cache.invalidate_file(file);
+        cache
+            .put(old.clone(), file, Arc::new(RowGroupSelection::new(10, 10)))
+            .await;
+        assert!(cache.get(&old, file).await.is_some());
+        assert!(cache.get(&new, file).await.is_none());
+        assert!(cache.get(&copied, file).await.is_none());
+        assert!(
+            cache
+                .get(&PredicateKey::new_fulltext(json), file)
+                .await
+                .is_none()
+        );
+
+        let ordinary = Arc::new(BTreeMap::from([(IndexTarget::ColumnId(1), request)]));
+        assert_eq!(
+            PredicateKey::new_fulltext_fine(ordinary.clone(), new_id),
+            PredicateKey::new_fulltext(ordinary)
+        );
     }
 
     #[test]

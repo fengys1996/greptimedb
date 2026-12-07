@@ -1383,8 +1383,15 @@ async fn test_json_path_flush_retry_indexes_physical_string_after_hint_change() 
     );
 }
 
+#[rstest::rstest]
+#[case::tantivy(datatypes::schema::FulltextBackend::Tantivy)]
+#[case::bloom(datatypes::schema::FulltextBackend::Bloom)]
 #[tokio::test]
-async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
+async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys(
+    #[case] backend: datatypes::schema::FulltextBackend,
+) {
+    use std::collections::BTreeMap;
+
     use api::helper::encode_json_value;
     use api::v1::{helper::row, value::ValueData};
     use common_function::scalars::json::json_get::JsonGetWithType;
@@ -1393,6 +1400,14 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
     use datatypes::json::{JsonSettings, JsonTypeHint, value::JsonValue};
     use datatypes::schema::{FulltextAnalyzer, FulltextBackend};
     use datatypes::types::json_type::JsonNativeType;
+    use index::fulltext_index::Config;
+    use index::target::IndexTarget;
+
+    use crate::sst::index::fulltext_index::applier::FulltextIndexApplier;
+    use crate::sst::index::fulltext_index::applier::builder::{
+        FulltextQuery, FulltextRequest, FulltextTerm,
+    };
+    use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -1415,7 +1430,8 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
                 skipping_index: None,
                 fulltext_index: Some(FulltextOptions {
                     enable: true,
-                    backend: FulltextBackend::Tantivy,
+                    backend: backend.clone(),
+                    case_sensitive: analyzer == FulltextAnalyzer::Chinese,
                     analyzer,
                     ..Default::default()
                 }),
@@ -1435,8 +1451,8 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
         .await
         .unwrap();
     let rows = [
-        (1, serde_json::json!({"a": {"b": "hit"}, "a.b": "miss"})),
-        (2, serde_json::json!({"a": {"b": "miss"}, "a.b": "hit"})),
+        (1, serde_json::json!({"a": {"b": "HIT"}, "a.b": "miss"})),
+        (2, serde_json::json!({"a": {"b": "miss"}, "a.b": "HIT"})),
     ]
     .into_iter()
     .map(|(ts, json)| {
@@ -1510,6 +1526,14 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
     let after = current_file_metas(&engine, region_id).await.remove(0);
     assert_eq!(after.file_id, before.file_id);
     assert!(after.index_version > before.index_version);
+    let manager = region.access_layer.build_puffin_manager();
+    let reader = manager.reader(&after.index_id()).await.unwrap();
+    let puffin_metadata = reader.metadata().await.unwrap();
+    let blobs = puffin_metadata.index_blob_keys();
+    let prefix = match backend {
+        FulltextBackend::Tantivy => INDEX_BLOB_TYPE_TANTIVY,
+        FulltextBackend::Bloom => INDEX_BLOB_TYPE_BLOOM,
+    };
     let full_scan = RecordBatches::try_collect(
         engine
             .scan_to_stream(region_id, ScanRequest::default())
@@ -1534,9 +1558,72 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
             .unwrap();
         assert!(entry.created_indexes.contains(&IndexType::InvertedIndex));
         assert!(entry.created_indexes.contains(&IndexType::FulltextIndex));
+        let target = IndexTarget::new_json_path(entry.column_id, path.clone()).unwrap();
+        let blob_key = format!("{prefix}-{}", target.encode());
+        let config = Config::from_blob_metadata(blobs.get(&blob_key).unwrap().unwrap()).unwrap();
+        assert_eq!(config.case_sensitive, path == &paths[0]);
+
+        // A query using the original settings still passes the footer prefilter.
+        let request = FulltextRequest {
+            queries: vec![FulltextQuery("HIT".into())],
+            terms: vec![FulltextTerm {
+                col_lowered: false,
+                term: "HIT".into(),
+            }],
+            ..Default::default()
+        };
+        let fulltext = FulltextIndexApplier::new(
+            region.access_layer.table_dir().to_string(),
+            region.access_layer.path_type(),
+            region.access_layer.object_store().clone(),
+            BTreeMap::from([(target, request)]),
+            region.access_layer.puffin_manager_factory().clone(),
+            &source_metadata,
+        );
+        let requests = fulltext
+            .compatible_requests_for_sst(&source_metadata)
+            .unwrap();
+        let row_id = (expected_ts - 1) as usize;
+        match backend {
+            FulltextBackend::Tantivy => {
+                let rows = fulltext
+                    .apply_fine(
+                        after.index_id(),
+                        Some(after.index_file_size),
+                        &requests,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                if path == &paths[0] {
+                    // The rebuilt blob uses different match semantics: do not prune.
+                    assert!(rows.is_none());
+                } else {
+                    assert_eq!(
+                        rows.unwrap().into_iter().collect::<Vec<_>>(),
+                        [row_id as u32]
+                    );
+                }
+            }
+            FulltextBackend::Bloom => {
+                // Bloom derives conservative probes from the actual blob settings.
+                let groups = fulltext
+                    .apply_coarse(
+                        after.index_id(),
+                        Some(after.index_file_size),
+                        std::iter::once((2, true)),
+                        &requests,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(groups[0].1.iter().any(|range| range.contains(&row_id)));
+            }
+        }
         let filter = json_get
             .call(vec![col("field_0"), lit(expression)])
-            .eq(lit("hit"));
+            .eq(lit("HIT"));
         let applier =
             crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder::new(
                 region.access_layer.table_dir().to_string(),

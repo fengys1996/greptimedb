@@ -46,7 +46,7 @@ use crate::error::{
 };
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
-use crate::sst::index::column::{compatible_fulltext_options, fulltext_target_options};
+use crate::sst::index::column::fulltext_target_options;
 use crate::sst::index::fulltext_index::applier::builder::FulltextRequest;
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::puffin_manager::{
@@ -193,7 +193,7 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Keeps ordinary string columns and JSON paths with compatible fulltext settings in the SST footer.
+    /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
     /// Returns `None` when no compatible request remains for this SST.
     pub fn compatible_requests_for_sst(
         &self,
@@ -262,25 +262,9 @@ impl FulltextIndexApplier {
             return false;
         };
         // JSON path hints can change backend, case sensitivity, and analyzer.
-        compatible_fulltext_options(expected, &actual)
-    }
-
-    /// Checks the blob itself because a rebuild can change its settings without rewriting the SST footer.
-    fn blob_matches_path(
-        &self,
-        target: &IndexTarget,
-        backend: FulltextBackend,
-        config: &Config,
-    ) -> bool {
-        if matches!(target, IndexTarget::ColumnId(_)) {
-            return true;
-        }
-        self.expected_options.get(target).is_some_and(|expected| {
-            expected.backend == backend
-                && expected.case_sensitive == config.case_sensitive
-                && (backend == FulltextBackend::Bloom
-                    || super::fulltext_config(expected) == *config)
-        })
+        expected.backend == actual.backend
+            && expected.case_sensitive == actual.case_sensitive
+            && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
     }
 }
 
@@ -377,7 +361,14 @@ impl FulltextIndexApplier {
         };
 
         let config = Config::from_blob_metadata(dir.metadata()).context(ApplyFulltextIndexSnafu)?;
-        if !self.blob_matches_path(target, FulltextBackend::Tantivy, &config) {
+        // Rebuilds can change JSON path index settings without rewriting the SST footer.
+        // Exact matches must use the expected analyzer and case sensitivity.
+        if matches!(target, IndexTarget::JsonPath(_))
+            && !self.expected_options.get(target).is_some_and(|expected| {
+                expected.backend == FulltextBackend::Tantivy
+                    && super::fulltext_config(expected) == config
+            })
+        {
             return Ok(None);
         }
         let path = dir.path();
@@ -497,9 +488,6 @@ impl FulltextIndexApplier {
         let config =
             Config::from_blob_metadata(reader.metadata()).context(ApplyFulltextIndexSnafu)?;
 
-        if !self.blob_matches_path(target, FulltextBackend::Bloom, &config) {
-            return Ok(false);
-        }
         let predicates = Self::request_to_predicates(request, &config);
         if predicates.is_empty() {
             return Ok(false);
@@ -906,13 +894,6 @@ mod tests {
             );
             let unchanged = applier.compatible_requests_for_sst(&metadata).unwrap();
             assert!(Arc::ptr_eq(&unchanged, &applier.requests));
-            let mut config = Config {
-                analyzer: Analyzer::English,
-                case_sensitive: options.case_sensitive,
-            };
-            assert!(applier.blob_matches_path(&path, backend.clone(), &config));
-            config.case_sensitive = !config.case_sensitive;
-            assert!(!applier.blob_matches_path(&path, backend.clone(), &config));
             for name in [
                 "granularity",
                 "false_positive_rate",
