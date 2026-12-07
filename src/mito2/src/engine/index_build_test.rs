@@ -1316,7 +1316,50 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             index_type,
         })
         .into();
-        assert_eq!(current_file_metas(&engine, region_id).await, [expected]);
+        assert_eq!(
+            current_file_metas(&engine, region_id).await,
+            [expected.clone()]
+        );
+
+        // The same unbuildable targets must not mask removal of a historical HLL.
+        let mut historical = expected.clone();
+        historical.json_path_index_skips.clear();
+        historical.available_indexes = smallvec::smallvec![IndexType::HllIndex];
+        historical.indexes = vec![crate::sst::file::ColumnIndexMetadata {
+            column_id,
+            created_indexes: [IndexType::HllIndex].into_iter().collect(),
+            ..Default::default()
+        }];
+        engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: vec![historical],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for expected_reads in [1, 0] {
+            footer_reads.store(0, Ordering::Relaxed);
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(footer_reads.load(Ordering::Relaxed), expected_reads);
+        }
+        let retired = current_file_metas(&engine, region_id).await.remove(0);
+        assert_eq!(retired.index_version, expected.index_version + 1);
+        assert!(!retired.exists_index());
+        assert!(retired.indexes.is_empty());
+        assert!(retired.available_indexes.is_empty());
+        assert_eq!(
+            retired.json_path_index_skips,
+            expected.json_path_index_skips
+        );
     }
 }
 

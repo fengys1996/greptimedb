@@ -1159,14 +1159,11 @@ impl IndexBuildTask {
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
         let skips_changed = skips != self.source.file_meta.json_path_index_skips;
         if indexer.is_empty() {
-            if self.can_remove_all_indexes() || skips_changed {
-                return Ok(ControlFlow::Continue((
-                    indexer,
-                    IndexOutput::default(),
-                    skips,
-                )));
-            }
-            return Ok(ControlFlow::Break(self.aborted("No index to build")));
+            return Ok(ControlFlow::Continue((
+                indexer,
+                IndexOutput::default(),
+                skips,
+            )));
         }
 
         if indexer.requires_row_scan() && reader.is_none() {
@@ -1284,15 +1281,26 @@ impl IndexBuildTask {
 
     /// Disabled options may remove old indexes after handler validation.
     /// A failed plan is not an empty removal plan and must retain the old file.
-    fn can_remove_all_indexes(&self) -> bool {
-        self.source.file_meta.exists_index()
-            && self
-                .indexer_builder
-                .index_build_inputs
-                .as_ref()
-                .is_some_and(|inputs| {
-                    inputs.plan.check_success().is_ok() && inputs.plan.entries().next().is_none()
-                })
+    fn can_remove_all_indexes(&self, skips: &[JsonPathIndexSkip]) -> bool {
+        let Some(inputs) = &self.indexer_builder.index_build_inputs else {
+            return false;
+        };
+        let file = &self.source.file_meta;
+        if !file.exists_index() || inputs.plan.check_success().is_err() {
+            return false;
+        }
+        if inputs.plan.entries().next().is_none() {
+            return true;
+        }
+        // Unbuildable JSON targets must not prevent removal of a disabled extension.
+        // Keep the previous generation if an extension is still requested.
+        !skips.is_empty()
+            && inputs.plan.entries().all(|entry| entry.kind.is_builtin())
+            && registry::IndexBuildPlan::has_removed_extensions(
+                file,
+                &self.target_region_metadata,
+                &self.reason,
+            )
     }
 
     /// Commits the build result, uploading a replacement Puffin if one was built.
@@ -1303,7 +1311,10 @@ impl IndexBuildTask {
         new_index_version: u64,
         skips: Vec<JsonPathIndexSkip>,
     ) -> Result<IndexBuildReport> {
-        if index_output.file_size == 0 && skips != self.source.file_meta.json_path_index_skips {
+        if index_output.file_size == 0 && !self.can_remove_all_indexes(&skips) {
+            if skips == self.source.file_meta.json_path_index_skips {
+                return Ok(self.aborted("No index to build"));
+            }
             // Record skips for future rebuilds without retiring the current Puffin.
             let mut updated = self.source.file_meta.clone();
             updated.json_path_index_skips = skips;
@@ -4438,7 +4449,7 @@ mod tests {
         };
 
         if remove_sketches {
-            assert!(task.can_remove_all_indexes());
+            assert!(task.can_remove_all_indexes(&[]));
             for column_level in [false, true] {
                 let mut mixed = task.clone();
                 if column_level {
@@ -4452,7 +4463,7 @@ mod tests {
                         .available_indexes
                         .push(IndexType::InvertedIndex);
                 }
-                assert!(mixed.can_remove_all_indexes());
+                assert!(mixed.can_remove_all_indexes(&[]));
             }
         }
 

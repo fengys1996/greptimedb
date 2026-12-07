@@ -368,21 +368,31 @@ impl IndexBuildPlan {
 
     /// Whether every handler considers the published file current.
     pub fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        let has_removed_extensions = matches!(
-            context.build_type,
+        self.failure.is_none()
+            && !Self::has_removed_extensions(file, context.metadata, &context.build_type)
+            && self
+                .planned
+                .iter()
+                .all(|plan| plan.is_current(file, context))
+    }
+
+    pub(super) fn has_removed_extensions(
+        file: &FileMeta,
+        metadata: &RegionMetadataRef,
+        reason: &IndexBuildType,
+    ) -> bool {
+        matches!(
+            reason,
             IndexBuildType::Manual | IndexBuildType::SchemaChange
         ) && ExtensionIndexKind::ALL.iter().any(|kind| {
             let index_type = IndexKind::Extension(*kind).index_type();
             let configured = |column_id| {
-                context
-                    .metadata
-                    .column_by_id(column_id)
-                    .is_some_and(|column| {
-                        column
-                            .column_schema
-                            .metadata()
-                            .contains_key(kind.required_metadata_key())
-                    })
+                metadata.column_by_id(column_id).is_some_and(|column| {
+                    column
+                        .column_schema
+                        .metadata()
+                        .contains_key(kind.required_metadata_key())
+                })
             };
             let mut has_column_descriptor = false;
             for column in &file.indexes {
@@ -396,19 +406,13 @@ impl IndexBuildPlan {
             // Legacy file-level descriptors cannot identify individual columns.
             !has_column_descriptor
                 && file.available_indexes.contains(&index_type)
-                && !context.metadata.column_metadatas.iter().any(|column| {
+                && !metadata.column_metadatas.iter().any(|column| {
                     column
                         .column_schema
                         .metadata()
                         .contains_key(kind.required_metadata_key())
                 })
-        });
-        self.failure.is_none()
-            && !has_removed_extensions
-            && self
-                .planned
-                .iter()
-                .all(|plan| plan.is_current(file, context))
+        })
     }
 }
 
