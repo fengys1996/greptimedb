@@ -150,10 +150,6 @@ pub struct FulltextIndexApplier {
     /// Requests to be applied.
     requests: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
 
-    /// Schema used to resolve the query predicates and their expected index settings.
-    region_id: store_api::storage::RegionId,
-    schema_version: u64,
-
     /// Expected fulltext settings from the current schema.
     expected_options: BTreeMap<IndexTarget, FulltextOptions>,
 
@@ -192,24 +188,9 @@ impl FulltextIndexApplier {
         Self {
             requests,
             expected_options,
-            region_id: metadata.region_id,
-            schema_version: metadata.schema_version,
             index_source,
             bloom_filter_index_cache: None,
         }
-    }
-
-    pub(crate) fn result_cache_key(
-        &self,
-        requests: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
-        index_version: u64,
-    ) -> crate::cache::index::result_cache::PredicateKey {
-        crate::cache::index::result_cache::PredicateKey::fulltext_for_sst(
-            requests,
-            self.region_id,
-            self.schema_version,
-            index_version,
-        )
     }
 
     /// Keeps ordinary string columns and JSON paths with compatible fulltext settings in the SST footer.
@@ -932,10 +913,6 @@ mod tests {
             assert!(applier.blob_matches_path(&path, backend.clone(), &config));
             config.case_sensitive = !config.case_sensitive;
             assert!(!applier.blob_matches_path(&path, backend.clone(), &config));
-            assert_ne!(
-                applier.result_cache_key(unchanged.clone(), 0),
-                applier.result_cache_key(unchanged, 1)
-            );
             for name in [
                 "granularity",
                 "false_positive_rate",
