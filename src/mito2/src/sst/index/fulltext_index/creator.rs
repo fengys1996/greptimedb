@@ -797,7 +797,7 @@ mod tests {
                         &metadata,
                     )
                     .with_bloom_filter_cache(Some(cache.clone()));
-                    let requests = applier.compatible_requests_for_sst(&metadata, &[]).unwrap();
+                    let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
                     assert_eq!(requests.len(), 1);
                     for change in 0..3 {
                         let mut changed_hints = hints.to_vec();
@@ -823,16 +823,13 @@ mod tests {
                                 ),
                             )));
                         assert_eq!(
-                            applier.compatible_requests_for_sst(&changed, &[]).is_some(),
+                            applier.compatible_requests_for_sst(&changed).is_some(),
                             change == 0 && backend == FulltextBackend::Bloom,
                         );
                     }
                     assert!(
                         applier
-                            .compatible_requests_for_sst(
-                                &mock_region_metadata(backend.clone()),
-                                &[]
-                            )
+                            .compatible_requests_for_sst(&mock_region_metadata(backend.clone()))
                             .is_none()
                     );
                     for _ in 0..2 {
@@ -1113,7 +1110,7 @@ mod tests {
             );
 
             let requests = applier
-                .compatible_requests_for_sst(&region_metadata, &[])
+                .compatible_requests_for_sst(&region_metadata)
                 .unwrap();
             let backend = backend.clone();
             async move {

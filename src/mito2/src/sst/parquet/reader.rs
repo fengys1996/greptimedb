@@ -1015,9 +1015,7 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier
-                .compatible_requests_for_sst(sst_metadata, &self.file_handle.meta_ref().indexes)
-            else {
+            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
                 continue;
             };
             let predicate_key = index_applier
@@ -1279,9 +1277,7 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier
-                .compatible_requests_for_sst(sst_metadata, &self.file_handle.meta_ref().indexes)
-            else {
+            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
                 continue;
             };
             let predicate_key = index_applier
