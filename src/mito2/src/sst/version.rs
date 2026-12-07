@@ -141,13 +141,6 @@ impl SstVersion {
                     if current == file.as_ref() {
                         return;
                     }
-                    // A skip-only publication keeps the same Puffin file.
-                    if current.index_version == new_index_version
-                        && current.json_path_index_skips != file.json_path_index_skips
-                    {
-                        *f = f.with_updated_index(file.clone());
-                        return;
-                    }
                     if current.is_index_up_to_date(&file) {
                         if f.index_id().version > new_index_version {
                             common_telemetry::warn!(
@@ -156,6 +149,13 @@ impl SstVersion {
                                 file
                             );
                         }
+                        if f.index_id().version == new_index_version
+                            && current.json_path_index_skips != file.json_path_index_skips
+                        {
+                            *f = f.with_updated_index(file.clone());
+                            return;
+                        }
+
                         if current.file_id() == file.file_id()
                             && current.dedup_marker_trusted != file.dedup_marker_trusted
                         {
@@ -175,9 +175,7 @@ impl SstVersion {
                         *f = f.with_updated_index(file.clone());
                     }
                 })
-                .or_insert_with(|| {
-                    FileHandle::new(file.clone(), file_purger.clone())
-                });
+                .or_insert_with(|| FileHandle::new(file.clone(), file_purger.clone()));
         }
     }
 

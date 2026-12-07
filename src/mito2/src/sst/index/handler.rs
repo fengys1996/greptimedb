@@ -28,7 +28,9 @@ use store_api::storage::ColumnId;
 
 use crate::read::Batch;
 use crate::region::options::IndexOptions;
-use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, RegionIndexId};
+use crate::sst::file::{
+    ColumnIndexMetadata, FileHandle, FileMeta, JsonPathIndexSkip, RegionIndexId,
+};
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinWriter};
@@ -64,7 +66,7 @@ pub struct PlanContext<'a> {
 /// Inputs for constructing all of one handler's indexes in a single output file.
 pub struct BuildContext<'a> {
     /// Configured JSON path indexes that the SST's physical schema cannot support.
-    pub json_path_index_skips: &'a [crate::sst::file::JsonPathIndexSkip],
+    pub json_path_index_skips: &'a [JsonPathIndexSkip],
     /// Shared output schema.
     pub metadata: &'a RegionMetadataRef,
     /// Physical output index identity.
