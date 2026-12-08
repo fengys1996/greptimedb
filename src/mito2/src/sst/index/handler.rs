@@ -139,11 +139,6 @@ pub trait PlannedIndex: Send + Sync + Debug {
     /// Requested column formats. Every entry kind must belong to this plan.
     fn entries(&self) -> &[PlanEntry];
 
-    /// Whether this plan needs materialized JSON fields when rebuilding an existing SST.
-    fn has_json_path_targets(&self) -> bool {
-        false
-    }
-
     /// Prepares input reuse before any output batch is consumed.
     async fn build(
         &self,

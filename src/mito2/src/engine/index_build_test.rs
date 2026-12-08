@@ -1258,7 +1258,7 @@ async fn test_manual_rebuild_reuses_json_path_skips() {
     .await;
     let mut extra = indexed_string(&["extra"]);
     extra.fulltext_index = None;
-    test.set_hints(vec![message.clone(), extra]).await;
+    test.set_hints(vec![message.clone(), extra.clone()]).await;
     test.footer_reads.store(0, Ordering::Relaxed);
     test.manual_rebuild().await;
     assert_eq!(test.footer_reads.load(Ordering::Relaxed), 1);
@@ -1282,16 +1282,85 @@ async fn test_manual_rebuild_reuses_json_path_skips() {
     test.manual_rebuild().await;
     assert_eq!(test.footer_reads.load(Ordering::Relaxed), 0);
 
-    // A newly requested full-text index needs one more inspection. With only skips
-    // to publish, the existing Puffin generation must survive.
-    test.set_hints(vec![indexed_string(&["extra"])]).await;
-    expected.json_path_index_skips = test.skips("extra", &JSON_INDEX_TYPES);
+    // Removing the only built path must retire the Puffin even though extra is already skipped.
+    test.set_hints(vec![extra]).await;
+    expected.index_version += 1;
+    expected.index_file_size = 0;
+    expected.indexes.clear();
+    expected.available_indexes.clear();
     for expected_reads in [1, 0] {
         test.footer_reads.store(0, Ordering::Relaxed);
         test.manual_rebuild().await;
         assert_eq!(test.footer_reads.load(Ordering::Relaxed), expected_reads);
         assert_eq!(test.current_file().await, expected);
     }
+
+    // A newly requested index on the same skipped path still needs an inspection.
+    test.set_hints(vec![indexed_string(&["extra"])]).await;
+    test.footer_reads.store(0, Ordering::Relaxed);
+    test.manual_rebuild().await;
+    assert_eq!(test.footer_reads.load(Ordering::Relaxed), 1);
+    expected.json_path_index_skips = test.skips("extra", &JSON_INDEX_TYPES);
+    assert_eq!(test.current_file().await, expected);
+}
+
+#[rstest::rstest]
+#[case::path_descriptors(false)]
+#[case::legacy_file_level(true)]
+#[tokio::test]
+async fn test_manual_rebuild_removes_json_path_index_kinds(#[case] legacy: bool) {
+    let mut hint = indexed_string(&["message"]);
+    let test = JsonIndexTest::new(
+        vec![hint.clone()],
+        serde_json::json!({"message": "hello"}),
+        async_build_mode_config(true),
+    )
+    .await;
+    hint.skipping_index = None;
+    hint.fulltext_index = None;
+    test.set_hints(vec![hint]).await;
+    test.manual_rebuild().await;
+    let rebuilt = test.current_file().await;
+    assert_eq!(
+        rebuilt.available_indexes.as_slice(),
+        &[IndexType::InvertedIndex]
+    );
+
+    if legacy {
+        // Old manifests recorded path-only indexes in available_indexes alone.
+        let region_id = rebuilt.region_id;
+        let table_dir = test
+            .engine
+            .get_region(region_id)
+            .unwrap()
+            .table_dir()
+            .to_owned();
+        let mut legacy_file = rebuilt.clone();
+        legacy_file.indexes.clear();
+        test.engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: vec![legacy_file],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        reopen_region(&test.engine, region_id, table_dir, true, HashMap::new()).await;
+        let reopened = test.current_file().await;
+        assert!(reopened.indexes.is_empty());
+        assert_eq!(reopened.available_indexes, rebuilt.available_indexes);
+    }
+    test.set_hints(vec![]).await;
+    test.footer_reads.store(0, Ordering::Relaxed);
+    test.manual_rebuild().await;
+    let retired = test.current_file().await;
+    assert!(!retired.exists_index());
+    assert_eq!(retired.index_version, rebuilt.index_version + 1);
+    test.manual_rebuild().await;
+    assert_eq!(test.current_file().await, retired);
+    assert_eq!(test.footer_reads.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

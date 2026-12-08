@@ -25,6 +25,7 @@ use crate::config::{BloomFilterConfig, FulltextIndexConfig, InvertedIndexConfig,
 use crate::error::{Error, ExternalSnafu, InvalidConfigSnafu};
 use crate::sst::file::{FileMeta, IndexType};
 use crate::sst::index::IndexBuildType;
+use crate::sst::index::column::has_removed_json_path_indexes;
 use crate::sst::index::handler::builtin::BuiltinIndexHandler;
 use crate::sst::index::handler::{
     IndexKindHandler, IndexKindProviderRef, PlanContext, PlanEntry, PlannedIndex,
@@ -368,23 +369,39 @@ impl IndexBuildPlan {
 
     /// Whether every handler considers the published file current.
     pub fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        self.failure.is_none()
-            && !Self::has_removed_extensions(file, context.metadata, &context.build_type)
-            && self
-                .planned
-                .iter()
-                .all(|plan| plan.is_current(file, context))
+        if self.failure.is_some() {
+            return false;
+        }
+        if matches!(
+            context.build_type,
+            IndexBuildType::Manual | IndexBuildType::SchemaChange
+        ) && ((self.is_empty() && Self::has_only_file_level_builtin_indexes(file))
+            || Self::has_removed_extensions(file, context.metadata)
+            || has_removed_json_path_indexes(context.metadata, &file.indexes))
+        {
+            return false;
+        }
+        self.planned
+            .iter()
+            .all(|plan| plan.is_current(file, context))
     }
 
-    pub(super) fn has_removed_extensions(
-        file: &FileMeta,
-        metadata: &RegionMetadataRef,
-        reason: &IndexBuildType,
-    ) -> bool {
-        matches!(
-            reason,
-            IndexBuildType::Manual | IndexBuildType::SchemaChange
-        ) && ExtensionIndexKind::ALL.iter().any(|kind| {
+    // Older writers recorded JSON-path-only Puffin files by kind, without column descriptors.
+    fn has_only_file_level_builtin_indexes(file: &FileMeta) -> bool {
+        file.indexes.is_empty()
+            && !file.available_indexes.is_empty()
+            && file.available_indexes.iter().all(|kind| {
+                matches!(
+                    kind,
+                    IndexType::InvertedIndex
+                        | IndexType::BloomFilterIndex
+                        | IndexType::FulltextIndex
+                )
+            })
+    }
+
+    fn has_removed_extensions(file: &FileMeta, metadata: &RegionMetadataRef) -> bool {
+        ExtensionIndexKind::ALL.iter().any(|kind| {
             let index_type = IndexKind::Extension(*kind).index_type();
             let configured = |column_id| {
                 metadata.column_by_id(column_id).is_some_and(|column| {

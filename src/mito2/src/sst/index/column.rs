@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{HashMap, HashSet};
+
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
 use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
@@ -29,8 +31,9 @@ use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::error::{ConvertVectorSnafu, IndexOptionsSnafu, InvalidRecordBatchSnafu, Result};
-use crate::sst::file::{IndexType, JsonPathIndexSkip};
+use crate::sst::file::{ColumnIndexMetadata, IndexType, JsonPathIndexSkip};
 use crate::sst::index::IndexBuildType;
+use crate::sst::index::handler::PlanEntry;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::parquet::format::PrimaryKeyArray;
 
@@ -59,6 +62,63 @@ pub(crate) fn json_index_hints(
     Ok(current.metadata().json_settings().type_hints().to_vec())
 }
 
+/// Whether rebuilding this column and index kind needs the materialized JSON fields.
+pub(super) fn has_json_path_index(metadata: &RegionMetadata, entry: &PlanEntry) -> bool {
+    let Some(column) = metadata.column_by_id(entry.column_id) else {
+        return false;
+    };
+    if !column.column_schema.data_type.is_json2() {
+        return false;
+    }
+    let Ok(Some(extension)) = json_extension(column) else {
+        return false;
+    };
+    extension
+        .metadata()
+        .json_settings()
+        .type_hints()
+        .iter()
+        .any(|hint| json_path_index_types(hint).any(|ty| ty == entry.kind.index_type()))
+}
+
+/// Checks whether any published JSON path index is absent from the current configuration.
+pub(super) fn has_removed_json_path_indexes(
+    metadata: &RegionMetadata,
+    indexes: &[ColumnIndexMetadata],
+) -> bool {
+    let mut recorded = HashMap::new();
+    for index in indexes {
+        if let Some(path) = index.json_path.as_deref() {
+            for &kind in &index.created_indexes {
+                recorded
+                    .entry(index.column_id)
+                    .or_insert_with(Vec::new)
+                    .push((path, kind));
+            }
+        }
+    }
+    for (column_id, paths) in recorded {
+        let extension = metadata
+            .column_by_id(column_id)
+            .filter(|col| col.column_schema.data_type.is_json2())
+            .and_then(|col| json_extension(col).ok().flatten());
+        let Some(extension) = extension else {
+            return true;
+        };
+        let configured: HashSet<_> = extension
+            .metadata()
+            .json_settings()
+            .type_hints()
+            .iter()
+            .flat_map(|hint| json_path_index_types(hint).map(|kind| (hint.path.as_slice(), kind)))
+            .collect();
+        if paths.iter().any(|path| !configured.contains(path)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Finds configured JSON path indexes that cannot be built from the physical schema
 /// of a batch read without nested projection.
 pub(super) fn json_path_index_skips(
@@ -75,11 +135,8 @@ pub(super) fn json_path_index_skips(
             continue;
         };
         for hint in extension.metadata().json_settings().type_hints() {
-            let fulltext_enabled = hint
-                .fulltext_index
-                .as_ref()
-                .is_some_and(|options| options.enable);
-            if !hint.inverted_index && hint.skipping_index.is_none() && !fulltext_enabled {
+            let mut index_types = json_path_index_types(hint).peekable();
+            if index_types.peek().is_none() {
                 continue;
             }
             let root = schema.field_with_name(&column.column_schema.name).ok();
@@ -93,20 +150,12 @@ pub(super) fn json_path_index_skips(
             });
             // An older SST may store an object or array at a path now hinted as a scalar.
             let scalar_missing = leaf.is_none_or(|ty| ty.is_nested());
-            for (index_type, skip) in [
-                (
-                    IndexType::InvertedIndex,
-                    scalar_missing && hint.inverted_index,
-                ),
-                (
-                    IndexType::BloomFilterIndex,
-                    scalar_missing && hint.skipping_index.is_some(),
-                ),
-                (
-                    IndexType::FulltextIndex,
-                    fulltext_enabled && leaf.is_none_or(|ty| !ty.is_string()),
-                ),
-            ] {
+            for index_type in index_types {
+                let skip = if index_type == IndexType::FulltextIndex {
+                    leaf.is_none_or(|ty| !ty.is_string())
+                } else {
+                    scalar_missing
+                };
                 if skip {
                     skips.push(JsonPathIndexSkip {
                         column_id: column.column_id,
@@ -118,6 +167,21 @@ pub(super) fn json_path_index_skips(
         }
     }
     skips
+}
+
+fn json_path_index_types(hint: &JsonTypeHint) -> impl Iterator<Item = IndexType> {
+    [
+        (IndexType::InvertedIndex, hint.inverted_index),
+        (IndexType::BloomFilterIndex, hint.skipping_index.is_some()),
+        (
+            IndexType::FulltextIndex,
+            hint.fulltext_index
+                .as_ref()
+                .is_some_and(|options| options.enable),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, enabled)| enabled.then_some(kind))
 }
 
 fn json_extension(column: &ColumnMetadata) -> Result<Option<Json2ExtensionType>> {
@@ -354,6 +418,39 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
+
+    #[test]
+    fn test_rebuild_checks_json_paths_for_planned_column_and_kind() {
+        use datatypes::json::JsonSettings;
+
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["a".into()],
+                data_type: ConcreteDataType::int64_datatype(),
+                inverted_index: true,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap();
+        let (metadata, _) =
+            crate::test_util::sst_util::new_json2_record_batch_with_settings(settings).unwrap();
+        let needs_json = |column_id, kind| {
+            has_json_path_index(
+                &metadata,
+                &PlanEntry {
+                    column_id,
+                    kind,
+                    format_version: 1,
+                },
+            )
+        };
+        assert!(needs_json(0, IndexKind::Inverted));
+        assert!(!needs_json(0, IndexKind::Bloom));
+        assert!(!needs_json(0, IndexKind::Fulltext));
+        assert!(!needs_json(1, IndexKind::Inverted));
+    }
 
     #[test]
     fn test_rebuild_skips_only_configured_indexes() {

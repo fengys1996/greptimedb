@@ -128,6 +128,7 @@ impl<S> RegionWorkerLoop<S> {
         });
 
         IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id: region.region_id,
             file: file.clone(),
             target_region_metadata: snapshot.metadata.clone(),

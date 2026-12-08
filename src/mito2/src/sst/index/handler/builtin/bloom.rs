@@ -94,12 +94,6 @@ impl PlannedIndex for BloomPlan {
         &self.entries
     }
 
-    fn has_json_path_targets(&self) -> bool {
-        self.targets
-            .iter()
-            .any(|(target, _)| matches!(target, IndexTarget::JsonPath(_)))
-    }
-
     async fn build(
         &self,
         context: &BuildContext<'_>,

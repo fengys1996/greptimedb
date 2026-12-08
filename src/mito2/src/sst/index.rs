@@ -816,6 +816,8 @@ pub struct IndexBuildTask {
     /// rebuild happens later when a flush, compaction, schema change, or manual
     /// index build request schedules it.
     pub(crate) target_region_metadata: RegionMetadataRef,
+    /// Unsupported JSON path indexes found while inspecting this SST for rebuild.
+    pub(crate) json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// The manifest state this build is based on.
     pub(crate) source: IndexBuildSource,
     /// Index options of the target region when the task was created.
@@ -1005,7 +1007,7 @@ impl IndexBuildTask {
         } else {
             0
         };
-        let (mut indexer, index_output, skips) =
+        let (mut indexer, index_output) =
             match self.create_index(region_file_id, new_index_version).await? {
                 ControlFlow::Continue(created) => created,
                 ControlFlow::Break(report) => return Ok(report),
@@ -1020,7 +1022,7 @@ impl IndexBuildTask {
                 .await);
         }
 
-        self.publish(region_file_id, index_output, new_index_version, skips)
+        self.publish(region_file_id, index_output, new_index_version)
             .await
     }
 
@@ -1120,10 +1122,10 @@ impl IndexBuildTask {
 
     /// Detects unsupported JSON path targets and builds indexes for the remaining targets.
     async fn create_index(
-        &self,
+        &mut self,
         region_file_id: RegionFileId,
         new_index_version: u64,
-    ) -> Result<ControlFlow<IndexBuildReport, (Indexer, IndexOutput, Vec<JsonPathIndexSkip>)>> {
+    ) -> Result<ControlFlow<IndexBuildReport, (Indexer, IndexOutput)>> {
         let reader_builder = || {
             self.access_layer
                 .read_sst(self.file.clone())
@@ -1131,13 +1133,11 @@ impl IndexBuildTask {
         };
         let mut reader = None;
         let mut first_batch = None;
-        let mut skips = self.source.file_meta.json_path_index_skips.clone();
         if self
             .indexer_builder
             .plan()
-            .planned()
-            .iter()
-            .any(|plan| plan.has_json_path_targets())
+            .entries()
+            .any(|entry| column::has_json_path_index(&self.target_region_metadata, entry))
         {
             reader = reader_builder().build().await?;
             let Some(input) = reader.as_mut() else {
@@ -1147,23 +1147,34 @@ impl IndexBuildTask {
             let Some(batch) = &first_batch else {
                 return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
             };
-            skips = column::json_path_index_skips(
+            self.json_path_index_skips = column::json_path_index_skips(
                 &self.target_region_metadata,
                 batch.schema().as_ref(),
             );
         }
         let mut indexer = self
             .indexer_builder
-            .build_with_json_path_skips(region_file_id, new_index_version, None, &skips)
+            .build_with_json_path_skips(
+                region_file_id,
+                new_index_version,
+                None,
+                &self.json_path_index_skips,
+            )
             .await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
-        let skips_changed = skips != self.source.file_meta.json_path_index_skips;
         if indexer.is_empty() {
-            return Ok(ControlFlow::Continue((
-                indexer,
-                IndexOutput::default(),
-                skips,
-            )));
+            // Built-in plans have no creator when all targets were filtered out.
+            // An extension can also decline a requested entry without completing it.
+            if !indexer.discarded().is_empty()
+                || self
+                    .indexer_builder
+                    .plan()
+                    .entries()
+                    .any(|entry| !entry.kind.is_builtin())
+            {
+                return Ok(ControlFlow::Break(self.aborted("No index was created")));
+            }
+            return Ok(ControlFlow::Continue((indexer, IndexOutput::default())));
         }
 
         if indexer.requires_row_scan() && reader.is_none() {
@@ -1202,10 +1213,10 @@ impl IndexBuildTask {
                 region_id: self.region_id,
             });
         }
-        if output.file_size == 0 && !skips_changed {
+        if output.file_size == 0 {
             return Ok(ControlFlow::Break(self.aborted("No index was created")));
         }
-        Ok(ControlFlow::Continue((indexer, output, skips)))
+        Ok(ControlFlow::Continue((indexer, output)))
     }
 
     /// Aborts a failed replacement before propagating the rebuild error.
@@ -1219,18 +1230,11 @@ impl IndexBuildTask {
         Ok(())
     }
 
-    /// A budget skip may omit a new kind, but must not erase an existing one.
+    /// Keep the published generation when the replacement exceeds its budget.
     fn check_rebuild_indexer(&self, indexer: &Indexer) -> Result<(), Arc<Error>> {
         indexer.check_success()?;
         let source = &self.source.file_meta;
-        if indexer.discarded().iter().any(|kind| {
-            let index_type = kind.index_type();
-            source.available_indexes.contains(&index_type)
-                || source
-                    .indexes
-                    .iter()
-                    .any(|column| column.created_indexes.contains(&index_type))
-        }) {
+        if source.exists_index() && !indexer.discarded().is_empty() {
             warn!(
                 "Preserving previous index generation after budget discard, region_id: {}, file_id: {}, discarded: {:?}",
                 self.region_id,
@@ -1279,45 +1283,21 @@ impl IndexBuildTask {
         Ok(())
     }
 
-    /// Disabled options may remove old indexes after handler validation.
-    /// A failed plan is not an empty removal plan and must retain the old file.
-    fn can_remove_all_indexes(&self, skips: &[JsonPathIndexSkip]) -> bool {
-        let Some(inputs) = &self.indexer_builder.index_build_inputs else {
-            return false;
-        };
-        let file = &self.source.file_meta;
-        if !file.exists_index() || inputs.plan.check_success().is_err() {
-            return false;
-        }
-        if inputs.plan.entries().next().is_none() {
-            return true;
-        }
-        // Unbuildable JSON targets must not prevent removal of a disabled extension.
-        // Keep the previous generation if an extension is still requested.
-        !skips.is_empty()
-            && inputs.plan.entries().all(|entry| entry.kind.is_builtin())
-            && registry::IndexBuildPlan::has_removed_extensions(
-                file,
-                &self.target_region_metadata,
-                &self.reason,
-            )
-    }
-
     /// Commits the build result, uploading a replacement Puffin if one was built.
     async fn publish(
         &self,
         region_file_id: RegionFileId,
         index_output: IndexOutput,
         new_index_version: u64,
-        skips: Vec<JsonPathIndexSkip>,
     ) -> Result<IndexBuildReport> {
-        if index_output.file_size == 0 && !self.can_remove_all_indexes(&skips) {
-            if skips == self.source.file_meta.json_path_index_skips {
+        let source = &self.source.file_meta;
+        let skips = &self.json_path_index_skips;
+        if index_output.file_size == 0 && !source.exists_index() {
+            if *skips == source.json_path_index_skips {
                 return Ok(self.aborted("No index to build"));
             }
-            // Record skips for future rebuilds without retiring the current Puffin.
-            let mut updated = self.source.file_meta.clone();
-            updated.json_path_index_skips = skips;
+            let mut updated = source.clone();
+            updated.json_path_index_skips.clone_from(skips);
             return self.commit_index(region_file_id, updated, None).await;
         }
 
@@ -1334,8 +1314,9 @@ impl IndexBuildTask {
         updated.indexes = index_output.build_indexes()?;
         updated.index_file_size = index_output.file_size;
         updated.index_version = new_index_version;
-        updated.json_path_index_skips = skips;
-        self.commit_index(region_file_id, updated, Some(new_index_version))
+        updated.json_path_index_skips.clone_from(skips);
+        let uploaded_version = (index_output.file_size > 0).then_some(new_index_version);
+        self.commit_index(region_file_id, updated, uploaded_version)
             .await
     }
 
@@ -3473,6 +3454,7 @@ mod tests {
 
         // Create mock task.
         let task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3562,6 +3544,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3677,6 +3660,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3788,6 +3772,7 @@ mod tests {
         let builder = mock_indexer_builder(metadata.clone(), &env).await;
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id: metadata.region_id,
             file: original.clone(),
             target_region_metadata: metadata.clone(),
@@ -3897,6 +3882,7 @@ mod tests {
         Arc::make_mut(&mut builder).build_type = reason.clone();
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id: target.region_id,
             file: FileHandle::new(original.clone(), file_purger.clone()),
             source: IndexBuildSource::new(original.clone(), target.schema_version),
@@ -3967,6 +3953,12 @@ mod tests {
                 max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
                 num_rows: info.num_rows as u64,
                 num_row_groups: info.num_row_groups,
+                // A previous JSON path hint no longer exists in the target metadata.
+                json_path_index_skips: vec![JsonPathIndexSkip {
+                    column_id: 2,
+                    path: vec!["obsolete".into()],
+                    index_type: IndexType::InvertedIndex,
+                }],
                 ..Default::default()
             };
             seed_manifest_file(&manifest_ctx, &file_meta).await;
@@ -3984,6 +3976,7 @@ mod tests {
                 .unwrap();
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                json_path_index_skips: Vec::new(),
                 region_id: metadata.region_id,
                 file: FileHandle::new(file_meta.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4015,6 +4008,7 @@ mod tests {
             // The reused creator rejects row updates, even when built-in creators need a scan.
             task.index_build(version).await.unwrap();
             let published = manifest_ctx.manifest().await.files[&file_meta.file_id].clone();
+            assert!(published.json_path_index_skips.is_empty());
             assert!(published.available_indexes.contains(&IndexType::HllIndex));
             assert!(published.index_file_size > 0);
             let reader = env
@@ -4117,6 +4111,7 @@ mod tests {
             }
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                json_path_index_skips: Vec::new(),
                 region_id,
                 file: FileHandle::new(initial.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4226,7 +4221,10 @@ mod tests {
                     .map(|column| column.column_id)
                     .collect::<Vec<_>>();
                 assert_eq!(hll_columns, vec![0]);
-            } else if (old_hll && failure.is_some()) || (failure.is_none() && !old_hll) {
+            } else if (old_hll && failure.is_some())
+                || (failure.is_none() && !old_hll)
+                || failure == Some(ProviderFailure::Budget)
+            {
                 assert!(result.is_err(), "maintenance must fail for {failure:?}");
                 assert_eq!(
                     old, published,
@@ -4408,6 +4406,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, mut result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4431,25 +4430,6 @@ mod tests {
             index_options: IndexOptions::default(),
             result_senders: vec![result_tx],
         };
-
-        if remove_sketches {
-            assert!(task.can_remove_all_indexes(&[]));
-            for column_level in [false, true] {
-                let mut mixed = task.clone();
-                if column_level {
-                    mixed.source.file_meta.indexes[0]
-                        .created_indexes
-                        .push(IndexType::InvertedIndex);
-                } else {
-                    mixed
-                        .source
-                        .file_meta
-                        .available_indexes
-                        .push(IndexType::InvertedIndex);
-                }
-                assert!(mixed.can_remove_all_indexes(&[]));
-            }
-        }
 
         scheduler
             .schedule_build(&version_control, task.clone())
@@ -4581,6 +4561,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4651,6 +4632,7 @@ mod tests {
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
         let task = IndexBuildTask {
+            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: metadata,
