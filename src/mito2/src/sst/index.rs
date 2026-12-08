@@ -213,6 +213,8 @@ pub struct IndexOutput {
     pub version: u64,
     /// Successfully written column indexes.
     pub entries: Vec<CompletedEntry>,
+    /// JSON path targets the physical schema could not support during rebuild.
+    pub json_path_index_skips: Vec<JsonPathIndexSkip>,
 }
 
 impl IndexOutput {
@@ -269,6 +271,9 @@ pub struct Indexer {
     puffin_manager: Option<SstPuffinManager>,
     write_cache_enabled: bool,
     creators: Vec<ActiveIndex>,
+    /// A rebuild with path targets initializes its creators from the first nonempty batch.
+    pending_rebuild: Option<Arc<IndexerBuilderImpl>>,
+    json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// Shared retained-memory ceiling for all injected creators.
     extension_memory_limit: Option<usize>,
     dense_pk_decoder: Option<DensePrimaryKeyCodec>,
@@ -292,14 +297,16 @@ impl Indexer {
 
     /// Whether any active creator requires decoded rows.
     pub fn requires_row_scan(&self) -> bool {
-        self.creators
-            .iter()
-            .any(|active| active.creator.requires_row_scan())
+        self.pending_rebuild.is_some()
+            || self
+                .creators
+                .iter()
+                .any(|active| active.creator.requires_row_scan())
     }
 
-    /// Returns true if no index creator is active.
+    /// Whether there are no active or pending creators.
     pub(crate) fn is_empty(&self) -> bool {
-        self.creators.is_empty()
+        self.pending_rebuild.is_none() && self.creators.is_empty()
     }
 
     /// Whether this output has an active extension creator.
@@ -397,6 +404,16 @@ impl Indexer {
 
     /// Updates creators that require rows using the borrowed flat batch.
     pub async fn update_flat(&mut self, batch: &RecordBatch) {
+        if batch.num_rows() > 0
+            && let Some(builder) = self.pending_rebuild.take()
+        {
+            self.initialize_creators(&builder, None, Some(batch.schema_ref()))
+                .await;
+            if self.failure.is_some() {
+                self.abort().await;
+                return;
+            }
+        }
         self.do_update_flat(batch).await;
         self.enforce_memory_limits().await;
         self.flush_mem_metrics();
@@ -404,7 +421,12 @@ impl Indexer {
 
     /// Finalizes the index creation.
     pub async fn finish(&mut self) -> IndexOutput {
-        let output = self.do_finish().await;
+        // Without a nonempty batch there are no creators or observed skips to publish.
+        self.pending_rebuild = None;
+        let mut output = self.do_finish().await;
+        if self.failure.is_none() {
+            output.json_path_index_skips = std::mem::take(&mut self.json_path_index_skips);
+        }
         self.flush_mem_metrics();
         output
     }
@@ -550,59 +572,85 @@ impl IndexerBuilder for IndexerBuilderImpl {
         index_version: u64,
         row_group_size: Option<usize>,
     ) -> Indexer {
-        self.build_with_json_path_skips(region_file_id, index_version, row_group_size, &[])
-            .await
+        let mut indexer = Indexer::new(self, region_file_id, index_version);
+        indexer
+            .initialize_creators(self, row_group_size, None)
+            .await;
+        indexer
     }
 }
 
-impl IndexerBuilderImpl {
-    async fn build_with_json_path_skips(
-        &self,
-        region_file_id: RegionFileId,
-        index_version: u64,
-        row_group_size: Option<usize>,
-        skips: &[JsonPathIndexSkip],
-    ) -> Indexer {
-        let mut indexer = Indexer {
-            file_id: region_file_id.file_id(),
-            region_id: self.metadata.region_id,
-            physical_region_id: region_file_id.region_id(),
+impl Indexer {
+    fn new(builder: &IndexerBuilderImpl, file: RegionFileId, index_version: u64) -> Self {
+        Self {
+            file_id: file.file_id(),
+            region_id: builder.metadata.region_id,
+            physical_region_id: file.region_id(),
             index_version,
-            write_cache_enabled: self.write_cache_enabled,
+            write_cache_enabled: builder.write_cache_enabled,
             ..Default::default()
-        };
+        }
+    }
 
-        let plan = self.plan();
-        indexer.failure = plan.check_success().err();
+    async fn for_rebuild(
+        builder: Arc<IndexerBuilderImpl>,
+        file: RegionFileId,
+        version: u64,
+    ) -> Self {
+        if builder
+            .plan()
+            .entries()
+            .any(|entry| column::has_json_path_index(&builder.metadata, entry))
+        {
+            let mut indexer = Self::new(&builder, file, version);
+            indexer.pending_rebuild = Some(builder);
+            return indexer;
+        }
+        builder.build(file, version, None).await
+    }
+
+    async fn initialize_creators(
+        &mut self,
+        builder: &IndexerBuilderImpl,
+        row_group_size: Option<usize>,
+        physical_schema: Option<&arrow_schema::Schema>,
+    ) {
+        let plan = builder.plan();
+        self.failure = plan.check_success().err();
+        let mut skipped = Vec::new();
         let mut context = handler::BuildContext {
-            json_path_index_skips: skips,
-            metadata: &self.metadata,
-            output: RegionIndexId::new(region_file_id, index_version),
-            puffin_manager: &self.puffin_manager,
-            intermediate_manager: &self.intermediate_manager,
-            inputs: self
+            metadata: &builder.metadata,
+            output: RegionIndexId::new(
+                RegionFileId::new(self.physical_region_id, self.file_id),
+                self.index_version,
+            ),
+            puffin_manager: &builder.puffin_manager,
+            intermediate_manager: &builder.intermediate_manager,
+            inputs: builder
                 .index_build_inputs
                 .as_ref()
                 .map_or(&[], |inputs| &inputs.inputs),
-            input_puffin_manager: self
+            input_puffin_manager: builder
                 .index_build_inputs
                 .as_ref()
-                .map_or(&self.puffin_manager, |inputs| &inputs.input_puffin_manager),
-            can_merge_inputs: self
+                .map_or(&builder.puffin_manager, |inputs| {
+                    &inputs.input_puffin_manager
+                }),
+            can_merge_inputs: builder
                 .index_build_inputs
                 .as_ref()
                 .is_some_and(|inputs| inputs.can_merge_inputs),
-            memory_limit: self
+            memory_limit: builder
                 .index_build_inputs
                 .as_ref()
                 .and_then(|inputs| inputs.memory_limit),
             row_group_size,
-            output_rows: self
+            output_rows: builder
                 .index_build_inputs
                 .as_ref()
                 .and_then(|inputs| inputs.output_rows),
         };
-        indexer.extension_memory_limit = context.memory_limit;
+        self.extension_memory_limit = context.memory_limit;
         for planned in plan.planned() {
             let Some(first_kind) = planned.kinds().first() else {
                 let err = BoxedError::new(
@@ -611,18 +659,18 @@ impl IndexerBuilderImpl {
                     }
                     .build(),
                 );
-                warn!(err; "Failed to create index, region_id: {}", self.metadata.region_id);
-                indexer.record_failure(err);
+                warn!(err; "Failed to create index, region_id: {}", builder.metadata.region_id);
+                self.record_failure(err);
                 continue;
             };
             let builtin = planned.kinds().iter().all(|kind| kind.is_builtin());
             // Optional creators share the operation allocation. Pass only the
             // remaining retained budget before allowing another creator to build.
             context.memory_limit = if builtin {
-                indexer.extension_memory_limit
+                self.extension_memory_limit
             } else {
-                let remaining = indexer.extension_memory_limit.map(|limit| {
-                    let retained = indexer
+                let remaining = self.extension_memory_limit.map(|limit| {
+                    let retained = self
                         .creators
                         .iter()
                         .filter(|active| !active.is_builtin())
@@ -633,7 +681,18 @@ impl IndexerBuilderImpl {
                 });
                 remaining.into_iter().chain(planned.memory_limit()).min()
             };
-            match planned.build(&context).await {
+            let result = if builtin && let Some(schema) = physical_schema {
+                planned
+                    .build_for_schema(&context, schema)
+                    .await
+                    .map(|(creator, skips)| {
+                        skipped.extend(skips);
+                        creator
+                    })
+            } else {
+                planned.build(&context).await
+            };
+            match result {
                 Ok(Some(creator)) => {
                     let label = if builtin {
                         first_kind.as_str()
@@ -641,9 +700,9 @@ impl IndexerBuilderImpl {
                         TYPE_EXTENSION_INDEX
                     };
                     let limit = if builtin { None } else { context.memory_limit };
-                    indexer.push_creator(planned.kinds().to_vec(), creator, limit, label);
+                    self.push_creator(planned.kinds().to_vec(), creator, limit, label);
                     if !builtin {
-                        indexer.enforce_memory_limits().await;
+                        self.enforce_memory_limits().await;
                     }
                 }
                 Ok(None) => {}
@@ -653,21 +712,20 @@ impl IndexerBuilderImpl {
                     {
                         panic!("Failed to create index: {err:?}");
                     }
-                    warn!(err; "Failed to create index, region_id: {}, kinds: {:?}", self.metadata.region_id, planned.kinds());
-                    indexer.record_failure(err);
+                    warn!(err; "Failed to create index, region_id: {}, kinds: {:?}", builder.metadata.region_id, planned.kinds());
+                    self.record_failure(err);
                 }
             }
         }
-        indexer.prepare_dense_pk_decoder(&self.metadata);
-        indexer.intermediate_manager = Some(self.intermediate_manager.clone());
+        self.prepare_dense_pk_decoder(&builder.metadata);
+        self.intermediate_manager = Some(builder.intermediate_manager.clone());
 
-        if indexer.is_empty() {
-            indexer.abort().await;
-            return indexer;
+        if self.is_empty() {
+            self.abort().await;
+        } else {
+            self.puffin_manager = Some(builder.puffin_manager.clone());
         }
-
-        indexer.puffin_manager = Some(self.puffin_manager.clone());
-        indexer
+        self.json_path_index_skips = skipped;
     }
 }
 
@@ -816,8 +874,6 @@ pub struct IndexBuildTask {
     /// rebuild happens later when a flush, compaction, schema change, or manual
     /// index build request schedules it.
     pub(crate) target_region_metadata: RegionMetadataRef,
-    /// Unsupported JSON path indexes found while inspecting this SST for rebuild.
-    pub(crate) json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// The manifest state this build is based on.
     pub(crate) source: IndexBuildSource,
     /// Index options of the target region when the task was created.
@@ -1122,49 +1178,55 @@ impl IndexBuildTask {
 
     /// Detects unsupported JSON path targets and builds indexes for the remaining targets.
     async fn create_index(
-        &mut self,
+        &self,
         region_file_id: RegionFileId,
         new_index_version: u64,
     ) -> Result<ControlFlow<IndexBuildReport, (Indexer, IndexOutput)>> {
-        let reader_builder = || {
-            self.access_layer
+        let mut indexer = Indexer::for_rebuild(
+            self.indexer_builder.clone(),
+            region_file_id,
+            new_index_version,
+        )
+        .await;
+        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
+        if indexer.requires_row_scan() {
+            let reader = self
+                .access_layer
                 .read_sst(self.file.clone())
                 .expected_metadata(Some(self.target_region_metadata.clone()))
-        };
-        let mut reader = None;
-        let mut first_batch = None;
-        if self
-            .indexer_builder
-            .plan()
-            .entries()
-            .any(|entry| column::has_json_path_index(&self.target_region_metadata, entry))
-        {
-            reader = reader_builder().build().await?;
-            let Some(input) = reader.as_mut() else {
-                return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+                .build()
+                .await;
+            let mut reader = match reader {
+                Ok(Some(reader)) => reader,
+                Ok(None) => {
+                    indexer.abort().await;
+                    return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+                }
+                Err(err) => {
+                    indexer.abort().await;
+                    return Err(err);
+                }
             };
-            first_batch = input.next_record_batch().await?;
-            let Some(batch) = &first_batch else {
-                return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
-            };
-            self.json_path_index_skips = column::json_path_index_skips(
-                &self.target_region_metadata,
-                batch.schema().as_ref(),
-            );
+            while indexer.requires_row_scan() {
+                match reader.next_record_batch().await {
+                    Ok(Some(batch)) => {
+                        indexer.update_flat(&batch).await;
+                        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
+                    }
+                    Ok(None) if indexer.pending_rebuild.is_some() => {
+                        indexer.abort().await;
+                        return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        indexer.abort().await;
+                        return Err(err);
+                    }
+                }
+            }
         }
-        let mut indexer = self
-            .indexer_builder
-            .build_with_json_path_skips(
-                region_file_id,
-                new_index_version,
-                None,
-                &self.json_path_index_skips,
-            )
-            .await;
-        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
         if indexer.is_empty() {
-            // Built-in plans have no creator when all targets were filtered out.
-            // An extension can also decline a requested entry without completing it.
+            // Only an empty built-in plan (or one with every target skipped) can retire a Puffin.
             if !indexer.discarded().is_empty()
                 || self
                     .indexer_builder
@@ -1174,36 +1236,8 @@ impl IndexBuildTask {
             {
                 return Ok(ControlFlow::Break(self.aborted("No index was created")));
             }
-            return Ok(ControlFlow::Continue((indexer, IndexOutput::default())));
-        }
-
-        if indexer.requires_row_scan() && reader.is_none() {
-            reader = match reader_builder().build().await {
-                Ok(reader) => reader,
-                Err(err) => {
-                    indexer.abort().await;
-                    return Err(err);
-                }
-            };
-        }
-        if let Some(mut reader) = reader {
-            if let Some(batch) = first_batch {
-                indexer.update_flat(&batch).await;
-                self.check_rebuild_indexer_or_abort(&mut indexer).await?;
-            }
-            while indexer.requires_row_scan() {
-                match reader.next_record_batch().await {
-                    Ok(Some(batch)) => {
-                        indexer.update_flat(&batch).await;
-                        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        indexer.abort().await;
-                        return Err(err);
-                    }
-                }
-            }
+            let output = indexer.finish().await;
+            return Ok(ControlFlow::Continue((indexer, output)));
         }
         let output = indexer.finish().await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
@@ -1291,30 +1325,25 @@ impl IndexBuildTask {
         new_index_version: u64,
     ) -> Result<IndexBuildReport> {
         let source = &self.source.file_meta;
-        let skips = &self.json_path_index_skips;
         if index_output.file_size == 0 && !source.exists_index() {
-            if *skips == source.json_path_index_skips {
+            if index_output.json_path_index_skips == source.json_path_index_skips {
                 return Ok(self.aborted("No index to build"));
             }
             let mut updated = source.clone();
-            updated.json_path_index_skips.clone_from(skips);
+            updated.json_path_index_skips = index_output.json_path_index_skips;
             return self.commit_index(region_file_id, updated, None).await;
         }
 
         // Use the same file_id but with new version for index file.
-        self.maybe_upload_index_file(
-            index_output.clone(),
-            region_file_id.file_id(),
-            new_index_version,
-        )
-        .await?;
+        self.maybe_upload_index_file(&index_output, region_file_id.file_id(), new_index_version)
+            .await?;
 
         let mut updated = self.source.file_meta.clone();
         updated.available_indexes = index_output.build_available_indexes();
         updated.indexes = index_output.build_indexes()?;
         updated.index_file_size = index_output.file_size;
         updated.index_version = new_index_version;
-        updated.json_path_index_skips.clone_from(skips);
+        updated.json_path_index_skips = index_output.json_path_index_skips;
         let uploaded_version = (index_output.file_size > 0).then_some(new_index_version);
         self.commit_index(region_file_id, updated, uploaded_version)
             .await
@@ -1411,7 +1440,7 @@ impl IndexBuildTask {
 
     async fn maybe_upload_index_file(
         &self,
-        output: IndexOutput,
+        output: &IndexOutput,
         index_file_id: FileId,
         index_version: u64,
     ) -> Result<()> {
@@ -1455,7 +1484,7 @@ impl IndexBuildTask {
                     .clean(
                         &[SstInfo {
                             file_id,
-                            index_metadata: output,
+                            index_metadata: output.clone(),
                             ..Default::default()
                         }],
                         &write_cache.file_cache(),
@@ -3454,7 +3483,6 @@ mod tests {
 
         // Create mock task.
         let task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3544,7 +3572,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3660,7 +3687,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3772,7 +3798,6 @@ mod tests {
         let builder = mock_indexer_builder(metadata.clone(), &env).await;
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id: metadata.region_id,
             file: original.clone(),
             target_region_metadata: metadata.clone(),
@@ -3819,11 +3844,69 @@ mod tests {
         assert_eq!(*purger.0.lock().unwrap(), vec![refreshed]);
     }
 
-    #[rstest::rstest]
-    #[case::manual(IndexBuildType::Manual)]
-    #[case::schema_change(IndexBuildType::SchemaChange)]
     #[tokio::test]
-    async fn test_invalid_json_hint_preserves_published_index(#[case] reason: IndexBuildType) {
+    async fn test_rebuild_output_reports_skips_only_after_observing_rows() {
+        use crate::test_util::sst_util::new_json2_record_batch_with_settings;
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+
+        let hint = JsonTypeHint {
+            path: vec!["a".into()],
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: true,
+            skipping_index: Some(Default::default()),
+            fulltext_index: None,
+        };
+        let (metadata, _) = new_json2_record_batch_with_settings(
+            JsonSettings::try_new(vec![hint.clone()], Some(0)).unwrap(),
+        )
+        .unwrap();
+        // This older SST kept a in the JSON remainder.
+        let (_, batch) =
+            new_json2_record_batch_with_settings(JsonSettings::try_new(vec![], Some(0)).unwrap())
+                .unwrap();
+        let env = SchedulerEnv::new().await;
+        let mut builder = mock_indexer_builder(metadata, &env).await;
+        // Both kinds are configured, but this post-flush rebuild only requests inverted indexes.
+        Arc::make_mut(&mut builder).registry = Arc::new(registry::IndexRegistry::new(
+            Default::default(),
+            Default::default(),
+            BloomFilterConfig {
+                create_on_flush: Mode::Disable,
+                ..Default::default()
+            },
+        ));
+        let mut empty = Indexer::for_rebuild(builder.clone(), random_region_file_id(), 0).await;
+        empty.update_flat(&batch.slice(0, 0)).await;
+        assert!(empty.requires_row_scan());
+        let output = empty.finish().await;
+        assert_eq!(output.file_size, 0);
+        assert!(output.json_path_index_skips.is_empty());
+
+        let mut indexer = Indexer::for_rebuild(builder, random_region_file_id(), 0).await;
+        indexer.update_flat(&batch).await;
+        assert!(!indexer.requires_row_scan());
+        let output = indexer.finish().await;
+        assert_eq!(output.file_size, 0);
+        assert!(output.entries.is_empty());
+        assert_eq!(
+            output.json_path_index_skips,
+            [JsonPathIndexSkip {
+                column_id: 0,
+                path: hint.path,
+                index_type: IndexType::InvertedIndex,
+            }]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::invalid_manual(IndexBuildType::Manual, false)]
+    #[case::invalid_schema_change(IndexBuildType::SchemaChange, false)]
+    #[case::empty_scan(IndexBuildType::SchemaChange, true)]
+    #[tokio::test]
+    async fn test_rebuild_preserves_published_index_on_invalid_hint_or_empty_scan(
+        #[case] reason: IndexBuildType,
+        #[case] empty_scan: bool,
+    ) {
         use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
         use datatypes::json::{JsonSettings, JsonTypeHint};
         use index::inverted_index::format::reader::InvertedIndexBlobReader;
@@ -3850,7 +3933,7 @@ mod tests {
             vec![batch],
         )
         .await;
-        let original = FileMeta {
+        let mut original = FileMeta {
             region_id: metadata.region_id,
             file_id: info.file_id,
             file_size: info.file_size,
@@ -3862,15 +3945,30 @@ mod tests {
             indexes: info.index_metadata.build_indexes().unwrap(),
             ..Default::default()
         };
+        if empty_scan {
+            // Legacy manifests can record an extension at file level only.
+            original.available_indexes.push(IndexType::HllIndex);
+        }
         let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
         seed_manifest_file(&manifest_ctx, &original).await;
         let mut target = metadata;
-        let columns = &mut Arc::make_mut(&mut target).column_metadatas;
-        columns[0]
-            .column_schema
-            .mut_metadata()
-            .insert(EXTENSION_TYPE_METADATA_KEY.into(), "invalid json".into());
-        columns[1].column_schema.set_inverted_index(true);
+        if empty_scan {
+            let bound =
+                datatypes::value::Value::Timestamp(common_time::Timestamp::new_millisecond(10));
+            Arc::make_mut(&mut target).partition_expr = Some(
+                partition::expr::col("ts")
+                    .gt_eq(bound)
+                    .as_json_str()
+                    .unwrap(),
+            );
+        } else {
+            let columns = &mut Arc::make_mut(&mut target).column_metadatas;
+            columns[0]
+                .column_schema
+                .mut_metadata()
+                .insert(EXTENSION_TYPE_METADATA_KEY.into(), "invalid json".into());
+            columns[1].column_schema.set_inverted_index(true);
+        }
         let file_purger = Arc::new(NoopFilePurger {});
         let version = mock_version_control(
             target.clone(),
@@ -3880,9 +3978,13 @@ mod tests {
         .await;
         let mut builder = mock_indexer_builder(target.clone(), &env).await;
         Arc::make_mut(&mut builder).build_type = reason.clone();
+        if empty_scan {
+            Arc::make_mut(&mut Arc::make_mut(&mut builder).registry)
+                .register(Arc::new(FailingProvider(ProviderFailure::Reused)))
+                .unwrap();
+        }
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id: target.region_id,
             file: FileHandle::new(original.clone(), file_purger.clone()),
             source: IndexBuildSource::new(original.clone(), target.schema_version),
@@ -3900,20 +4002,25 @@ mod tests {
             result_senders: vec![],
         };
 
-        let err = task
-            .index_build(version)
-            .await
-            .err()
-            .expect("invalid JSON hint must fail the rebuild");
-
-        let causes =
-            std::iter::successors(Some(&err as &dyn std::error::Error), |error| error.source());
-        assert!(
-            causes
-                .into_iter()
-                .any(|cause| cause.to_string().contains("column 'j'")),
-            "{err:?}"
-        );
+        let result = task.index_build(version).await;
+        if empty_scan {
+            assert!(
+                matches!(result.unwrap(), IndexBuildReport::Done(IndexBuildOutcome::Aborted(reason))
+                if reason.contains("No SST rows"))
+            );
+        } else {
+            let err = result
+                .err()
+                .expect("invalid JSON hint must fail the rebuild");
+            let causes =
+                std::iter::successors(Some(&err as &dyn std::error::Error), |error| error.source());
+            assert!(
+                causes
+                    .into_iter()
+                    .any(|cause| cause.to_string().contains("column 'j'")),
+                "{err:?}"
+            );
+        }
         let published = manifest_ctx.manifest().await.files[&original.file_id].clone();
         assert_eq!(published.as_ref(), &original);
         let puffin = env
@@ -3976,7 +4083,6 @@ mod tests {
                 .unwrap();
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
-                json_path_index_skips: Vec::new(),
                 region_id: metadata.region_id,
                 file: FileHandle::new(file_meta.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4111,7 +4217,6 @@ mod tests {
             }
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
-                json_path_index_skips: Vec::new(),
                 region_id,
                 file: FileHandle::new(initial.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4406,7 +4511,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, mut result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4561,7 +4665,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4632,7 +4735,6 @@ mod tests {
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
         let task = IndexBuildTask {
-            json_path_index_skips: Vec::new(),
             region_id,
             file,
             target_region_metadata: metadata,

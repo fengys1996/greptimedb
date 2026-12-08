@@ -934,8 +934,8 @@ impl mock::oio::Read for FooterCountingReader {
 
 const JSON_INDEX_TYPES: [IndexType; 3] = [
     IndexType::InvertedIndex,
-    IndexType::BloomFilterIndex,
     IndexType::FulltextIndex,
+    IndexType::BloomFilterIndex,
 ];
 
 fn indexed_string(path: &[&str]) -> JsonTypeHint {

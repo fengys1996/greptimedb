@@ -44,6 +44,8 @@ impl Indexer {
     }
 
     pub(crate) async fn do_abort(&mut self) {
+        self.pending_rebuild = None;
+        self.json_path_index_skips.clear();
         self.dense_pk_decoder = None;
         while !self.creators.is_empty() {
             self.abort_creator(0).await;

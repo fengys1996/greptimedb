@@ -119,54 +119,45 @@ pub(super) fn has_removed_json_path_indexes(
     false
 }
 
-/// Finds configured JSON path indexes that cannot be built from the physical schema
-/// of a batch read without nested projection.
-pub(super) fn json_path_index_skips(
+/// Splits a built-in plan's targets into buildable targets and manifest skips for this file.
+pub(super) fn select_file_targets<T: Clone>(
+    targets: &[T],
+    target_of: impl Fn(&T) -> &IndexTarget,
     metadata: &RegionMetadata,
     schema: &arrow_schema::Schema,
-) -> Vec<JsonPathIndexSkip> {
+    index_type: IndexType,
+) -> (Vec<T>, Vec<JsonPathIndexSkip>) {
+    let mut selected = Vec::new();
     let mut skips = Vec::new();
-    for column in &metadata.column_metadatas {
-        if !column.column_schema.data_type.is_json2() {
-            continue;
-        }
-        // The planner handles malformed hints according to the build mode.
-        let Ok(Some(extension)) = json_extension(column) else {
-            continue;
-        };
-        for hint in extension.metadata().json_settings().type_hints() {
-            let mut index_types = json_path_index_types(hint).peekable();
-            if index_types.peek().is_none() {
+    for item in targets {
+        if let IndexTarget::JsonPath(path) = target_of(item) {
+            let leaf = metadata
+                .column_by_id(path.column_id())
+                .and_then(|column| schema.field_with_name(&column.column_schema.name).ok())
+                .and_then(|root| {
+                    path.path().iter().try_fold(root.data_type(), |ty, key| {
+                        let arrow_schema::DataType::Struct(fields) = ty else {
+                            return None;
+                        };
+                        fields.find(key).map(|(_, field)| field.data_type())
+                    })
+                });
+            let supported = leaf.is_some_and(|ty| match index_type {
+                IndexType::FulltextIndex => ty.is_string(),
+                _ => !ty.is_nested(),
+            });
+            if !supported {
+                skips.push(JsonPathIndexSkip {
+                    column_id: path.column_id(),
+                    path: path.path().to_vec(),
+                    index_type,
+                });
                 continue;
             }
-            let root = schema.field_with_name(&column.column_schema.name).ok();
-            let leaf = root.and_then(|field| {
-                hint.path.iter().try_fold(field.data_type(), |ty, key| {
-                    let arrow_schema::DataType::Struct(fields) = ty else {
-                        return None;
-                    };
-                    fields.find(key).map(|(_, field)| field.data_type())
-                })
-            });
-            // An older SST may store an object or array at a path now hinted as a scalar.
-            let scalar_missing = leaf.is_none_or(|ty| ty.is_nested());
-            for index_type in index_types {
-                let skip = if index_type == IndexType::FulltextIndex {
-                    leaf.is_none_or(|ty| !ty.is_string())
-                } else {
-                    scalar_missing
-                };
-                if skip {
-                    skips.push(JsonPathIndexSkip {
-                        column_id: column.column_id,
-                        path: hint.path.clone(),
-                        index_type,
-                    });
-                }
-            }
         }
+        selected.push(item.clone());
     }
-    skips
+    (selected, skips)
 }
 
 fn json_path_index_types(hint: &JsonTypeHint) -> impl Iterator<Item = IndexType> {
@@ -453,73 +444,56 @@ mod tests {
     }
 
     #[test]
-    fn test_rebuild_skips_only_configured_indexes() {
+    fn test_select_file_targets_checks_nested_leaf_type() {
         use arrow_schema::{DataType as ArrowType, Schema};
-        use datatypes::extension::json::JsonMetadata;
-        use datatypes::json::JsonSettings;
-        use datatypes::types::json_type::JsonNativeType;
 
-        let path_hint = |parent: &str| JsonTypeHint {
-            path: vec![parent.into(), "leaf".into()],
-            data_type: ConcreteDataType::int64_datatype(),
-            inverted_index: true,
-            skipping_index: None,
-            fulltext_index: None,
-        };
-        let mut missing = path_hint("missing");
-        missing.skipping_index = Some(Default::default());
-        let mut non_string = path_hint("non_string");
-        non_string.data_type = ConcreteDataType::string_datatype();
-        non_string.fulltext_index = Some(FulltextOptions {
-            enable: true,
-            ..Default::default()
-        });
-        let mut unindexed = path_hint("unindexed");
-        unindexed.inverted_index = false;
-        let hints = vec![
-            path_hint("valid"),
-            missing,
-            path_hint("wrong_type"),
-            path_hint("scalar_parent"),
-            non_string,
-            unindexed,
-        ];
-        let mut metadata = crate::test_util::sst_util::sst_region_metadata();
-        let column = &mut metadata.column_metadatas[2];
-        column.column_schema.data_type = ConcreteDataType::json2(JsonNativeType::object());
-        column
-            .column_schema
-            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
-                JsonSettings::try_new(hints, Some(0)).unwrap(),
-            ))));
-        let nested = |key: &str, ty| ArrowType::Struct(vec![Field::new(key, ty, true)].into());
+        let metadata = crate::test_util::sst_util::sst_region_metadata();
+        let column = &metadata.column_metadatas[2];
         let root = ArrowType::Struct(
-            vec![
-                Field::new("valid", nested("leaf", ArrowType::Int64), true),
-                Field::new("missing", nested("other", ArrowType::Int64), true),
-                Field::new("wrong_type", nested("leaf", ArrowType::Boolean), true),
-                Field::new("scalar_parent", ArrowType::Int64, true),
-                Field::new("non_string", nested("leaf", ArrowType::Int64), true),
-            ]
+            vec![Field::new(
+                "inner",
+                ArrowType::Struct(vec![Field::new("leaf", ArrowType::Int64, true)].into()),
+                true,
+            )]
             .into(),
         );
         let schema = Schema::new(vec![Field::new(&column.column_schema.name, root, true)]);
-        let column_id = column.column_id;
-        let skips = json_path_index_skips(&metadata, &schema);
-        let expected = [
-            ("missing", IndexType::InvertedIndex),
-            ("missing", IndexType::BloomFilterIndex),
-            ("scalar_parent", IndexType::InvertedIndex),
-            ("non_string", IndexType::FulltextIndex),
-        ];
-        assert_eq!(skips.len(), expected.len());
-        for (parent, index_type) in expected {
-            let path = path_hint(parent).path;
-            assert!(
-                skips
-                    .iter()
-                    .any(|skip| skip.matches(column_id, &path, index_type))
+        let target = |path: &[&str]| {
+            IndexTarget::new_json_path(
+                column.column_id,
+                path.iter().map(|s| s.to_string()).collect(),
+            )
+            .unwrap()
+        };
+        let scalar = target(&["inner", "leaf"]);
+        let object = target(&["inner"]);
+        let missing = target(&["absent"]);
+        for (kind, supported) in [
+            (IndexType::InvertedIndex, true),
+            (IndexType::BloomFilterIndex, true),
+            (IndexType::FulltextIndex, false),
+        ] {
+            let (selected, skips) = select_file_targets(
+                &[scalar.clone(), object.clone(), missing.clone()],
+                |t| t,
+                &metadata,
+                &schema,
+                kind,
             );
+            assert_eq!(
+                selected,
+                if supported {
+                    vec![scalar.clone()]
+                } else {
+                    vec![]
+                }
+            );
+            let paths: Vec<_> = skips.iter().map(|skip| skip.path.join(".")).collect();
+            if supported {
+                assert_eq!(paths, ["inner", "absent"]);
+            } else {
+                assert_eq!(paths, ["inner.leaf", "inner", "absent"]);
+            }
         }
     }
 

@@ -24,8 +24,9 @@ use index::target::IndexTarget;
 
 use crate::config::BloomFilterConfig;
 use crate::read::Batch;
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, JsonPathIndexSkip};
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
+use crate::sst::index::column::select_file_targets;
 use crate::sst::index::handler::builtin::{
     builtin_is_current, normalize_entries, target_column_id,
 };
@@ -82,6 +83,25 @@ impl BloomPlan {
             targets,
         })))
     }
+
+    fn build_with_targets(
+        &self,
+        context: &BuildContext<'_>,
+        targets: Vec<(IndexTarget, SkippingIndexOptions)>,
+    ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        BloomFilterIndexer::new_with_targets(
+            context.output.file_id(),
+            context.metadata,
+            context.intermediate_manager.clone(),
+            self.config.mem_threshold_on_create(),
+            targets,
+        )
+        .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
+        .map_err(BoxedError::new)
+    }
 }
 
 #[async_trait]
@@ -98,24 +118,22 @@ impl PlannedIndex for BloomPlan {
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
-        let targets: Vec<_> = self
-            .targets
-            .iter()
-            .filter(|(target, _)| context.can_build_target(target, IndexKind::Bloom))
-            .cloned()
-            .collect();
-        if targets.is_empty() {
-            return Ok(None);
-        }
-        BloomFilterIndexer::new_with_targets(
-            context.output.file_id(),
+        self.build_with_targets(context, self.targets.clone())
+    }
+
+    async fn build_for_schema(
+        &self,
+        context: &BuildContext<'_>,
+        schema: &arrow_schema::Schema,
+    ) -> Result<(Option<Box<dyn IndexCreator>>, Vec<JsonPathIndexSkip>), BoxedError> {
+        let (targets, skipped) = select_file_targets(
+            &self.targets,
+            |(target, _)| target,
             context.metadata,
-            context.intermediate_manager.clone(),
-            self.config.mem_threshold_on_create(),
-            targets,
-        )
-        .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
-        .map_err(BoxedError::new)
+            schema,
+            IndexKind::Bloom.index_type(),
+        );
+        Ok((self.build_with_targets(context, targets)?, skipped))
     }
 
     fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {

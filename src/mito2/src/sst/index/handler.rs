@@ -65,8 +65,6 @@ pub struct PlanContext<'a> {
 
 /// Inputs for constructing all of one handler's indexes in a single output file.
 pub struct BuildContext<'a> {
-    /// Configured JSON path indexes that the SST's physical schema cannot support.
-    pub json_path_index_skips: &'a [JsonPathIndexSkip],
     /// Shared output schema.
     pub metadata: &'a RegionMetadataRef,
     /// Physical output index identity.
@@ -91,18 +89,6 @@ pub struct BuildContext<'a> {
     pub row_group_size: Option<usize>,
     /// Exact row count when rebuilding an existing SST; unknown for compaction outputs.
     pub output_rows: Option<u64>,
-}
-
-impl BuildContext<'_> {
-    pub(super) fn can_build_target(&self, target: &IndexTarget, kind: IndexKind) -> bool {
-        let IndexTarget::JsonPath(path) = target else {
-            return true;
-        };
-        !self
-            .json_path_index_skips
-            .iter()
-            .any(|skip| skip.matches(path.column_id(), path.path(), kind.index_type()))
-    }
 }
 
 /// Shared plugin installed by the embedding application.
@@ -144,6 +130,15 @@ pub trait PlannedIndex: Send + Sync + Debug {
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError>;
+
+    /// Builds for an existing file and reports targets that its schema cannot support.
+    async fn build_for_schema(
+        &self,
+        context: &BuildContext<'_>,
+        _schema: &arrow_schema::Schema,
+    ) -> Result<(Option<Box<dyn IndexCreator>>, Vec<JsonPathIndexSkip>), BoxedError> {
+        Ok((self.build(context).await?, Vec::new()))
+    }
 
     /// Whether persisted entries satisfy this plan.
     /// The context uses the same file's indexes as the planning input.
