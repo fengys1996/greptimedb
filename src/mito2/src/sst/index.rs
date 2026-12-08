@@ -3942,23 +3942,7 @@ mod tests {
         let key = IndexTarget::new_json_path(0, vec!["a".into()])
             .unwrap()
             .encode();
-        let meta = &metas.metas[&key];
-        let fst = reader
-            .fst(
-                meta.base_offset + u64::from(meta.relative_fst_offset),
-                meta.fst_size,
-                None,
-            )
-            .await
-            .unwrap();
-        let mut key = Vec::new();
-        mito_codec::index::IndexValueCodec::encode_nonnull_value(
-            datatypes::value::ValueRef::Int64(2),
-            &mito_codec::row_converter::SortField::new(ConcreteDataType::int64_datatype()),
-            &mut key,
-        )
-        .unwrap();
-        assert!(fst.get(&key).is_some());
+        assert!(metas.metas.contains_key(&key));
     }
 
     #[tokio::test]

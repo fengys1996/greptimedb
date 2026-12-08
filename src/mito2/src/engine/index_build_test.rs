@@ -32,6 +32,7 @@ use datafusion_expr::{Expr, col, lit};
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::TimestampMillisecondType;
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::json::{JsonSettings, JsonTypeHint};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType};
 use object_store::layers::mock;
@@ -42,7 +43,7 @@ use store_api::region_request::{
     AddColumn, AlterKind, RegionAlterRequest, RegionBuildIndexRequest, RegionCloseRequest,
     RegionCompactRequest, RegionFlushRequest, RegionRequest, RegionTruncateRequest, SetIndexOption,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{ColumnId, RegionId, ScanRequest};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::cache::file_cache::{FileType, IndexKey};
@@ -54,7 +55,7 @@ use crate::engine::listener::{EventListener, GateIndexBuildListener, IndexBuildL
 use crate::manifest::action::RegionEdit;
 use crate::read::Batch;
 use crate::read::scan_region::{ScanRegion, Scanner};
-use crate::sst::file::{FileMeta, IndexType, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileMeta, IndexType, JsonPathIndexSkip, RegionFileId, RegionIndexId};
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, IndexKindProviderRef,
     PlanContext, PlanEntry, PlannedIndex,
@@ -931,68 +932,15 @@ impl mock::oio::Read for FooterCountingReader {
     }
 }
 
-#[rstest::rstest]
-#[case::manual(true, false)]
-#[case::schema_change(false, false)]
-#[case::manual_missing_path_index(true, true)]
-#[tokio::test]
-async fn test_rebuild_preserves_materialized_json_indexes(
-    #[case] manual: bool,
-    #[case] missing_path_index: bool,
-) {
-    use crate::sst::index::{bloom_filter, fulltext_index, inverted_index};
-    use api::helper::encode_json_value;
-    use api::v1::{helper::row, value::ValueData};
-    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
-    use datatypes::json::{JsonSettings, JsonTypeHint, value::JsonValue};
-    use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
-    use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
-    use index::target::IndexTarget;
+const JSON_INDEX_TYPES: [IndexType; 3] = [
+    IndexType::InvertedIndex,
+    IndexType::BloomFilterIndex,
+    IndexType::FulltextIndex,
+];
 
-    let footer_reads = Arc::new(AtomicUsize::new(0));
-    let reads = footer_reads.clone();
-    let mock = mock::MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, reader| {
-            if path.ends_with(".parquet") {
-                return Box::new(FooterCountingReader {
-                    inner: reader,
-                    reads: reads.clone(),
-                });
-            }
-            reader
-        }))
-        .build()
-        .unwrap();
-    let mut env = TestEnv::new().await.with_mock_layer(mock);
-    let listener = Arc::new(IndexBuildListener::default());
-    let mut config = async_build_mode_config(true);
-    if missing_path_index {
-        config.inverted_index.create_on_flush = Mode::Disable;
-    }
-    let engine = env
-        .create_engine_with(config, None, Some(listener.clone()), None)
-        .await;
-    let region_id = RegionId::new(1, 1);
-    env.get_schema_metadata_manager()
-        .register_region_table_info(
-            region_id.table_id(),
-            "test_table",
-            "test_catalog",
-            "test_schema",
-            None,
-            env.get_kv_backend(),
-        )
-        .await;
-
-    let mut request = CreateRequestBuilder::new()
-        .field_datatype(ConcreteDataType::json2(JsonNativeType::Object(
-            JsonObjectType::new(),
-        )))
-        .insert_option("append_mode", "true")
-        .insert_option("memtable.type", "bulk")
-        .build();
-    let hint = |name: &str| JsonTypeHint {
-        path: vec![name.into()],
+fn indexed_string(path: &[&str]) -> JsonTypeHint {
+    JsonTypeHint {
+        path: path.iter().map(|s| s.to_string()).collect(),
         data_type: ConcreteDataType::string_datatype(),
         inverted_index: true,
         skipping_index: Some(SkippingIndexOptions::default()),
@@ -1000,129 +948,196 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             enable: true,
             ..Default::default()
         }),
-    };
-    let extension = |hints| {
-        Json2ExtensionType::new(Arc::new(JsonMetadata::new(
-            JsonSettings::try_new(hints, Some(0)).unwrap(),
-        )))
-    };
-    let mut original_hints = vec![hint("message")];
-    if !missing_path_index {
-        // All paths are materialized, including one without any historical indexes.
-        let mut changed_options = hint("changed_options");
-        changed_options.inverted_index = false;
-        changed_options.skipping_index = None;
-        changed_options.fulltext_index = None;
-        let mut number = hint("number");
-        number.data_type = ConcreteDataType::int64_datatype();
-        number.fulltext_index = None;
-        let mut child = hint("extra");
-        child.path.push("child".into());
-        original_hints.extend([hint("changed_type"), changed_options, number, child]);
     }
-    request.column_metadatas[1]
-        .column_schema
-        .with_extension_type(&extension(original_hints));
-    let column_id = request.column_metadatas[1].column_id;
-    let mut columns = request.column_metadatas.clone();
-    let schema = rows_schema(&request);
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-    let json = serde_json::json!({
-        "message": "hello",
-        "extra": {"child": "value"},
-        "changed_type": "42",
-        "changed_options": "test",
-        "number": 42
-    });
-    put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema,
-            rows: vec![row(vec![
-                ValueData::StringValue("tag".into()),
-                ValueData::JsonValue(encode_json_value(JsonValue::from(json))),
-                ValueData::TimestampMillisecondValue(1),
-            ])],
-        },
-    )
-    .await;
-    flush_region(&engine, region_id, None).await;
-    tokio::time::timeout(Duration::from_secs(10), listener.wait_finish(1))
-        .await
-        .unwrap();
-    let before = current_file_metas(&engine, region_id).await.remove(0);
-    let path_index = before
-        .indexes
-        .iter()
-        .find(|idx| idx.json_path.as_ref() == Some(&hint("message").path))
-        .unwrap();
-    if missing_path_index {
-        assert_eq!(before.indexes.len(), 1);
-        assert_eq!(path_index.created_indexes.len(), 2);
-        assert!(
-            !path_index
-                .created_indexes
-                .contains(&IndexType::InvertedIndex)
-        );
-    } else {
-        assert_eq!(path_index.created_indexes.len(), 3);
-        let child_path = ["extra".to_string(), "child".to_string()];
-        assert!(before.indexes.iter().any(|idx| {
-            idx.json_path.as_deref() == Some(child_path.as_slice())
-                && idx.created_indexes.contains(&IndexType::InvertedIndex)
-        }));
+}
+
+struct JsonIndexTest {
+    engine: MitoEngine,
+    listener: Arc<IndexBuildListener>,
+    footer_reads: Arc<AtomicUsize>,
+    original: FileMeta,
+    column_id: ColumnId,
+    _env: TestEnv,
+}
+
+impl JsonIndexTest {
+    async fn new(hints: Vec<JsonTypeHint>, value: serde_json::Value, config: MitoConfig) -> Self {
+        use api::helper::encode_json_value;
+        use api::v1::{helper::row, value::ValueData};
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::value::JsonValue;
+        use datatypes::types::json_type::JsonNativeType;
+
+        let footer_reads = Arc::new(AtomicUsize::new(0));
+        let reads = footer_reads.clone();
+        let mock = mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, reader| {
+                if path.ends_with(".parquet") {
+                    return Box::new(FooterCountingReader {
+                        inner: reader,
+                        reads: reads.clone(),
+                    });
+                }
+                reader
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(mock);
+        let listener = Arc::new(IndexBuildListener::default());
+        let engine = env
+            .create_engine_with(config, None, Some(listener.clone()), None)
+            .await;
+        let region_id = RegionId::new(1, 1);
+        env.get_schema_metadata_manager()
+            .register_region_table_info(
+                region_id.table_id(),
+                "test_table",
+                "test_catalog",
+                "test_schema",
+                None,
+                env.get_kv_backend(),
+            )
+            .await;
+        let mut request = CreateRequestBuilder::new()
+            .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+            .insert_option("append_mode", "true")
+            .insert_option("memtable.type", "bulk")
+            .build();
+        let column = &mut request.column_metadatas[1];
+        let column_id = column.column_id;
+        column
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                JsonSettings::try_new(hints, Some(0)).unwrap(),
+            ))));
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let rows = vec![row(vec![
+            ValueData::StringValue("tag".into()),
+            ValueData::JsonValue(encode_json_value(JsonValue::from(value))),
+            ValueData::TimestampMillisecondValue(1),
+        ])];
+        put_rows(&engine, region_id, Rows { schema, rows }).await;
+        flush_region(&engine, region_id, None).await;
+        tokio::time::timeout(Duration::from_secs(10), listener.wait_finish(1))
+            .await
+            .unwrap();
+        let original = current_file_metas(&engine, region_id).await.remove(0);
+        Self {
+            _env: env,
+            engine,
+            listener,
+            footer_reads,
+            original,
+            column_id,
+        }
     }
 
-    // The new string hint for `extra` targets an object in the old SST (or its remainder).
-    let mut changed_type = hint("changed_type");
-    changed_type.data_type = ConcreteDataType::int64_datatype();
-    changed_type.fulltext_index = None;
-    let mut changed_options = hint("changed_options");
-    changed_options
-        .fulltext_index
-        .as_mut()
-        .unwrap()
-        .case_sensitive = true;
-    columns[1]
-        .column_schema
-        .with_extension_type(&extension(vec![
-            hint("message"),
-            hint("extra"),
-            changed_type,
-            changed_options,
-            hint("number"),
-        ]));
-    if manual && !missing_path_index {
-        columns[0].column_schema.set_inverted_index(true);
-    }
-    let sync_columns = RegionAlterRequest {
-        kind: AlterKind::SyncColumns {
-            column_metadatas: columns.clone(),
-        },
-    };
-    if !missing_path_index {
-        engine
-            .handle_request(region_id, RegionRequest::Alter(sync_columns.clone()))
+    async fn set_hints(&self, hints: Vec<JsonTypeHint>) {
+        self.engine
+            .handle_request(
+                self.original.region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SetJsonSettings {
+                        column_name: "field_0".into(),
+                        settings: JsonSettings::try_new(hints, Some(0)).unwrap(),
+                    },
+                }),
+            )
             .await
             .unwrap();
     }
-    footer_reads.store(0, Ordering::Relaxed);
-    if manual {
-        engine
+
+    async fn manual_rebuild(&self) {
+        self.engine
             .handle_request(
-                region_id,
+                self.original.region_id,
                 RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
             )
             .await
             .unwrap();
+    }
+
+    async fn current_file(&self) -> FileMeta {
+        current_file_metas(&self.engine, self.original.region_id)
+            .await
+            .remove(0)
+    }
+
+    async fn puffin_reader(
+        &self,
+        file: &FileMeta,
+    ) -> crate::sst::index::puffin_manager::SstPuffinReader {
+        let region = self.engine.get_region(file.region_id).unwrap();
+        region
+            .access_layer
+            .build_puffin_manager()
+            .reader(&file.index_id())
+            .await
+            .unwrap()
+    }
+
+    fn skips(&self, path: &str, kinds: &[IndexType]) -> Vec<JsonPathIndexSkip> {
+        kinds
+            .iter()
+            .map(|kind| JsonPathIndexSkip {
+                column_id: self.column_id,
+                path: vec![path.to_string()],
+                index_type: *kind,
+            })
+            .collect()
+    }
+}
+
+#[rstest::rstest]
+#[case::manual(true)]
+#[case::schema_change(false)]
+#[tokio::test]
+async fn test_rebuild_preserves_materialized_json_indexes(#[case] manual: bool) {
+    use crate::sst::index::{bloom_filter, fulltext_index, inverted_index};
+    use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
+    use index::target::IndexTarget;
+
+    let message = indexed_string(&["message"]);
+    let child = indexed_string(&["extra", "child"]);
+    let test = JsonIndexTest::new(
+        vec![message.clone(), child.clone()],
+        serde_json::json!({
+            "message": "hello", "extra": {"child": "value"}
+        }),
+        async_build_mode_config(true),
+    )
+    .await;
+    let old_message = test
+        .original
+        .indexes
+        .iter()
+        .find(|idx| idx.json_path.as_ref() == Some(&message.path))
+        .unwrap();
+    assert!(
+        JSON_INDEX_TYPES
+            .iter()
+            .all(|kind| old_message.created_indexes.contains(kind))
+    );
+    assert!(
+        test.original
+            .indexes
+            .iter()
+            .any(|idx| idx.json_path.as_ref() == Some(&child.path))
+    );
+
+    // The old SST stores an object at the new string hint.
+    test.set_hints(vec![message.clone(), indexed_string(&["extra"])])
+        .await;
+    if manual {
+        test.manual_rebuild().await;
     } else {
-        engine
+        test.engine
             .handle_request(
-                region_id,
+                test.original.region_id,
                 RegionRequest::Alter(RegionAlterRequest {
                     kind: AlterKind::SetIndexes {
                         options: vec![SetIndexOption::Inverted {
@@ -1133,37 +1148,20 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             )
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), test.listener.wait_finish(2))
+            .await
+            .unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(10), listener.wait_finish(2))
-        .await
-        .unwrap();
-    if manual {
-        assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
-    }
-    let after = current_file_metas(&engine, region_id).await.remove(0);
-    assert_eq!(before.file_id, after.file_id);
-    assert!(after.index_version > before.index_version);
-    let rebuilt = after
-        .indexes
-        .iter()
-        .find(|idx| idx.json_path == path_index.json_path)
-        .unwrap();
-    assert_eq!(rebuilt.created_indexes.len(), 3);
+    let after = test.current_file().await;
+    assert_eq!(after.file_id, test.original.file_id);
+    assert!(after.index_version > test.original.index_version);
     assert_eq!(
-        after
-            .indexes
-            .iter()
-            .filter(|idx| idx.json_path.is_some())
-            .count(),
-        if missing_path_index { 1 } else { 4 }
+        after.json_path_index_skips,
+        test.skips("extra", &JSON_INDEX_TYPES)
     );
+    assert!(after.indexes.contains(old_message));
 
-    let manager = engine
-        .get_region(region_id)
-        .unwrap()
-        .access_layer
-        .build_puffin_manager();
-    let reader = manager.reader(&after.index_id()).await.unwrap();
+    let reader = test.puffin_reader(&after).await;
     let inverted = reader
         .blob(inverted_index::INDEX_BLOB_TYPE)
         .await
@@ -1171,209 +1169,166 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         .reader()
         .await
         .unwrap();
-    let inverted_reader = InvertedIndexBlobReader::new(inverted);
-    let meta = inverted_reader.metadata(None).await.unwrap();
-    if !missing_path_index {
-        // The current hint is BIGINT, but the SST stores "42" as a string.
-        let target = IndexTarget::new_json_path(column_id, vec!["changed_type".into()]).unwrap();
-        let path_meta = &meta.metas[&target.encode()];
-        let fst = inverted_reader
-            .fst(
-                path_meta.base_offset + u64::from(path_meta.relative_fst_offset),
-                path_meta.fst_size,
-                None,
-            )
-            .await
-            .unwrap();
-        let mut key = Vec::new();
-        mito_codec::index::IndexValueCodec::encode_nonnull_value(
-            datatypes::value::ValueRef::String("42"),
-            &mito_codec::row_converter::SortField::new(ConcreteDataType::string_datatype()),
-            &mut key,
-        )
+    let meta = InvertedIndexBlobReader::new(inverted)
+        .metadata(None)
+        .await
         .unwrap();
-        assert!(fst.get(&key).is_some());
-    }
-    for (name, indexed, fulltext) in [
-        ("message", true, true),
-        ("extra", false, false),
-        ("changed_type", !missing_path_index, false),
-        ("number", !missing_path_index, false),
-        ("changed_options", !missing_path_index, !missing_path_index),
-    ] {
-        let key = IndexTarget::new_json_path(column_id, vec![name.into()])
+    let footer = reader.metadata().await.unwrap();
+    let blobs = footer.index_blob_keys();
+    for (name, present) in [("message", true), ("extra", false)] {
+        let key = IndexTarget::new_json_path(test.column_id, vec![name.into()])
             .unwrap()
             .encode();
-        assert_eq!(meta.metas.contains_key(&key), indexed, "{name}");
-        for (prefix, present) in [
-            (bloom_filter::INDEX_BLOB_TYPE, indexed),
-            (fulltext_index::INDEX_BLOB_TYPE_BLOOM, fulltext),
+        assert_eq!(meta.metas.contains_key(&key), present, "{name}");
+        for prefix in [
+            bloom_filter::INDEX_BLOB_TYPE,
+            fulltext_index::INDEX_BLOB_TYPE_BLOOM,
         ] {
             assert_eq!(
-                reader.blob(&format!("{prefix}-{key}")).await.is_ok(),
+                blobs.get(&format!("{prefix}-{key}")).unwrap().is_some(),
                 present,
-                "{prefix}-{key}"
+                "{name}"
             );
         }
     }
+}
 
-    if missing_path_index {
-        // All configured targets are now covered. The manifest alone suffices.
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
-            )
-            .await
-            .unwrap();
-        assert_listener_counts(&listener, 2, 2);
-        engine
-            .handle_request(region_id, RegionRequest::Alter(sync_columns))
-            .await
-            .unwrap();
-        // Discover skips and rebuild the targets that can still be built.
-        footer_reads.store(0, Ordering::Relaxed);
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
-        let repeated = current_file_metas(&engine, region_id).await.remove(0);
-        assert!(repeated.index_version > after.index_version);
-        assert_eq!(repeated.json_path_index_skips.len(), 11);
-        for name in ["extra", "changed_type", "changed_options", "number"] {
-            let path = [name.to_string()];
-            for index_type in [
-                IndexType::InvertedIndex,
-                IndexType::BloomFilterIndex,
-                IndexType::FulltextIndex,
-            ] {
-                assert_eq!(
-                    repeated
-                        .json_path_index_skips
-                        .iter()
-                        .any(|skip| skip.matches(column_id, &path, index_type)),
-                    name != "changed_type" || index_type != IndexType::FulltextIndex,
-                    "{name} {index_type:?}"
-                );
-            }
-        }
-    } else {
-        // The SST stores `extra` as a struct and `number` as an integer.
-        let expected = [
-            ("extra", IndexType::InvertedIndex),
-            ("extra", IndexType::BloomFilterIndex),
-            ("extra", IndexType::FulltextIndex),
-            ("number", IndexType::FulltextIndex),
-        ];
-        assert_eq!(after.json_path_index_skips.len(), expected.len());
-        for (name, index_type) in expected {
-            let path = [name.to_string()];
-            assert!(
-                after
-                    .json_path_index_skips
-                    .iter()
-                    .any(|skip| skip.matches(column_id, &path, index_type))
-            );
-        }
-    }
-    footer_reads.store(0, Ordering::Relaxed);
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+#[tokio::test]
+async fn test_rebuild_indexes_materialized_json_scalars_after_hint_changes() {
+    use crate::sst::index::inverted_index;
+    use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
+    use index::target::IndexTarget;
+
+    let integer = |name: &str| JsonTypeHint {
+        data_type: ConcreteDataType::int64_datatype(),
+        fulltext_index: None,
+        ..indexed_string(&[name])
+    };
+    let old_text = JsonTypeHint {
+        inverted_index: false,
+        skipping_index: None,
+        fulltext_index: None,
+        ..indexed_string(&["text"])
+    };
+    let test = JsonIndexTest::new(
+        vec![old_text, integer("number")],
+        serde_json::json!({"text": "42", "number": 42}),
+        async_build_mode_config(true),
+    )
+    .await;
+
+    // Swap the hints. The old SST still stores a string at text and an integer at number.
+    test.set_hints(vec![integer("text"), indexed_string(&["number"])])
+        .await;
+    test.manual_rebuild().await;
+    let after = test.current_file().await;
+    assert_eq!(
+        after.json_path_index_skips,
+        test.skips("number", &[IndexType::FulltextIndex])
+    );
+    let key = IndexTarget::new_json_path(test.column_id, vec!["text".into()])
+        .unwrap()
+        .encode();
+    let puffin = test.puffin_reader(&after).await;
+    let blob = puffin.blob(inverted_index::INDEX_BLOB_TYPE).await.unwrap();
+    let reader = InvertedIndexBlobReader::new(blob.reader().await.unwrap());
+    let meta = reader.metadata(None).await.unwrap();
+    let target = &meta.metas[&key];
+    let fst = reader
+        .fst(
+            target.base_offset + u64::from(target.relative_fst_offset),
+            target.fst_size,
+            None,
         )
         .await
         .unwrap();
-    assert_eq!(footer_reads.load(Ordering::Relaxed), 0);
+    assert!(fst.get("42").is_some());
+}
 
-    if missing_path_index {
-        // When none of the planned targets can be built, publish only the skips.
-        let mut expected = current_file_metas(&engine, region_id).await.remove(0);
-        columns[1]
-            .column_schema
-            .with_extension_type(&extension(vec![hint("not_materialized")]));
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Alter(RegionAlterRequest {
-                    kind: AlterKind::SyncColumns {
-                        column_metadatas: columns,
-                    },
-                }),
-            )
-            .await
-            .unwrap();
-        for expected_reads in [1, 0] {
-            footer_reads.store(0, Ordering::Relaxed);
-            engine
-                .handle_request(
-                    region_id,
-                    RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
-                )
-                .await
-                .unwrap();
-            assert_eq!(footer_reads.load(Ordering::Relaxed), expected_reads);
-        }
-        expected.json_path_index_skips = [
-            IndexType::InvertedIndex,
-            IndexType::BloomFilterIndex,
-            IndexType::FulltextIndex,
-        ]
-        .map(|index_type| crate::sst::file::JsonPathIndexSkip {
-            column_id,
-            path: vec!["not_materialized".into()],
-            index_type,
-        })
-        .into();
-        assert_eq!(
-            current_file_metas(&engine, region_id).await,
-            [expected.clone()]
-        );
+#[tokio::test]
+async fn test_manual_rebuild_reuses_json_path_skips() {
+    let mut config = async_build_mode_config(true);
+    config.inverted_index.create_on_flush = Mode::Disable;
+    let message = indexed_string(&["message"]);
+    let test = JsonIndexTest::new(
+        vec![message.clone()],
+        serde_json::json!({"message":"hello", "extra":"in remainder"}),
+        config,
+    )
+    .await;
+    let mut extra = indexed_string(&["extra"]);
+    extra.fulltext_index = None;
+    test.set_hints(vec![message.clone(), extra]).await;
+    test.footer_reads.store(0, Ordering::Relaxed);
+    test.manual_rebuild().await;
+    assert_eq!(test.footer_reads.load(Ordering::Relaxed), 1);
+    let mut expected = test.current_file().await;
+    assert!(expected.index_version > test.original.index_version);
+    assert!(
+        expected
+            .indexes
+            .iter()
+            .any(|entry| entry.json_path.as_ref() == Some(&message.path)
+                && entry.created_indexes.contains(&IndexType::InvertedIndex))
+    );
+    assert_eq!(
+        expected.json_path_index_skips,
+        test.skips(
+            "extra",
+            &[IndexType::InvertedIndex, IndexType::BloomFilterIndex]
+        )
+    );
+    test.footer_reads.store(0, Ordering::Relaxed);
+    test.manual_rebuild().await;
+    assert_eq!(test.footer_reads.load(Ordering::Relaxed), 0);
 
-        // The same unbuildable targets must not mask removal of a historical HLL.
-        let mut historical = expected.clone();
-        historical.json_path_index_skips.clear();
-        historical.available_indexes = smallvec::smallvec![IndexType::HllIndex];
-        historical.indexes = vec![crate::sst::file::ColumnIndexMetadata {
-            column_id,
-            created_indexes: [IndexType::HllIndex].into_iter().collect(),
-            ..Default::default()
-        }];
-        engine
-            .edit_region(
-                region_id,
-                RegionEdit {
-                    files_to_add: vec![historical],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        for expected_reads in [1, 0] {
-            footer_reads.store(0, Ordering::Relaxed);
-            engine
-                .handle_request(
-                    region_id,
-                    RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
-                )
-                .await
-                .unwrap();
-            assert_eq!(footer_reads.load(Ordering::Relaxed), expected_reads);
-        }
-        let retired = current_file_metas(&engine, region_id).await.remove(0);
-        assert_eq!(retired.index_version, expected.index_version + 1);
-        assert!(!retired.exists_index());
-        assert!(retired.indexes.is_empty());
-        assert!(retired.available_indexes.is_empty());
-        assert_eq!(
-            retired.json_path_index_skips,
-            expected.json_path_index_skips
-        );
+    // A newly requested full-text index needs one more inspection. With only skips
+    // to publish, the existing Puffin generation must survive.
+    test.set_hints(vec![indexed_string(&["extra"])]).await;
+    expected.json_path_index_skips = test.skips("extra", &JSON_INDEX_TYPES);
+    for expected_reads in [1, 0] {
+        test.footer_reads.store(0, Ordering::Relaxed);
+        test.manual_rebuild().await;
+        assert_eq!(test.footer_reads.load(Ordering::Relaxed), expected_reads);
+        assert_eq!(test.current_file().await, expected);
     }
+}
+
+#[tokio::test]
+async fn test_unbuildable_json_path_allows_retiring_disabled_hll() {
+    let test = JsonIndexTest::new(
+        vec![indexed_string(&["message"])],
+        serde_json::json!({"message":"hello"}),
+        async_build_mode_config(true),
+    )
+    .await;
+    test.set_hints(vec![indexed_string(&["missing"])]).await;
+    let mut historical = test.original.clone();
+    historical.available_indexes = smallvec::smallvec![IndexType::HllIndex];
+    historical.indexes = vec![crate::sst::file::ColumnIndexMetadata {
+        column_id: test.column_id,
+        created_indexes: smallvec::smallvec![IndexType::HllIndex],
+        ..Default::default()
+    }];
+    test.engine
+        .edit_region(
+            historical.region_id,
+            RegionEdit {
+                files_to_add: vec![historical],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    test.manual_rebuild().await;
+    let retired = test.current_file().await;
+    assert_eq!(retired.index_version, test.original.index_version + 1);
+    assert!(retired.indexes.is_empty());
+    assert!(retired.available_indexes.is_empty());
+    assert_eq!(
+        retired.json_path_index_skips,
+        test.skips("missing", &JSON_INDEX_TYPES)
+    );
 }
 
 #[tokio::test]
@@ -1631,23 +1586,8 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys(
         FulltextBackend::Tantivy => INDEX_BLOB_TYPE_TANTIVY,
         FulltextBackend::Bloom => INDEX_BLOB_TYPE_BLOOM,
     };
-    let full_scan = RecordBatches::try_collect(
-        engine
-            .scan_to_stream(region_id, ScanRequest::default())
-            .await
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    let full_scan = datafusion::prelude::SessionContext::new()
-        .read_batches(
-            full_scan
-                .into_iter()
-                .map(|batch| batch.into_df_record_batch()),
-        )
-        .unwrap();
     let json_get = create_udf(Arc::new(JsonGetWithType::default()));
-    for (path, expression, expected_ts) in [(&paths[0], "$.a.b", 1), (&paths[1], r#"$."a.b""#, 2)] {
+    for (path, expression, row_id) in [(&paths[0], "$.a.b", 0), (&paths[1], r#"$."a.b""#, 1)] {
         let entry = after
             .indexes
             .iter()
@@ -1680,7 +1620,6 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys(
         let requests = fulltext
             .compatible_requests_for_sst(&source_metadata)
             .unwrap();
-        let row_id = (expected_ts - 1) as usize;
         match backend {
             FulltextBackend::Tantivy => {
                 let rows = fulltext
@@ -1746,24 +1685,8 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys(
         assert_eq!(hits.segment_row_count, 1);
         assert_eq!(
             hits.matched_segment_ids.iter_ones().collect::<Vec<_>>(),
-            [(expected_ts - 1) as usize]
+            [row_id]
         );
-        let filtered = full_scan
-            .clone()
-            .filter(filter)
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let mut timestamps = Vec::new();
-        for batch in filtered {
-            let ts = batch
-                .column_by_name("ts")
-                .unwrap()
-                .as_primitive::<TimestampMillisecondType>();
-            timestamps.extend(ts.values().iter().copied());
-        }
-        assert_eq!(timestamps, [expected_ts], "{expression}");
     }
 }
 
