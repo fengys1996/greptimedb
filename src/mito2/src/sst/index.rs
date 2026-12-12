@@ -17,6 +17,7 @@ pub mod build;
 mod column;
 #[cfg(test)]
 mod column_test;
+pub mod descriptor;
 pub(crate) mod fulltext_index;
 pub mod handler;
 mod indexer;

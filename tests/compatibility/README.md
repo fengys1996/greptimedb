@@ -91,6 +91,12 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 `log-store`. The SQL runner cannot cover the object store WAL: it owns `wal.provider`. See the
 [fixture notes](wal/object_store/README.md).
 
+## SST index fixtures
+
+The [Puffin index descriptor fixtures](puffin/index_descriptor/README.md) cover
+target types in blob properties and a legacy reader scanning an SST with a
+described inverted index.
+
 ## Manifest fixtures
 
 [Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.

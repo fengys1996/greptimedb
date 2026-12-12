@@ -1,0 +1,9 @@
+{
+  "type": "greptime-described.greptime-inverted-index-v1",
+  "offset": 4,
+  "length": 1024,
+  "properties": {
+    "backend": "fixture",
+    "greptime.index-descriptor": "{\"targets\":[{\"target\":{\"ColumnId\":1},\"data_type\":{\"Timestamp\":{\"Microsecond\":null}}},{\"target\":{\"JsonPath\":{\"column_id\":7,\"path\":[\"a\"]}},\"data_type\":{\"Decimal128\":{\"precision\":18,\"scale\":6}}},{\"target\":{\"JsonPath\":{\"column_id\":7,\"path\":[\"b\",\"c\"]}},\"data_type\":{\"Timestamp\":{\"Millisecond\":null}}}]}"
+  }
+}

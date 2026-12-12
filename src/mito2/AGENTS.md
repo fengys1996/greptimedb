@@ -89,6 +89,8 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
+  The per-blob index type descriptor lives in `sst/index/descriptor.rs`; its
+  format and old-reader fixtures live in `tests/compatibility/puffin/index_descriptor/`.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.
   The region manifest owns the file inventory and time bounds. Verify
