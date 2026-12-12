@@ -1891,6 +1891,139 @@ async fn test_index_build_type_manual_basic() {
 }
 
 #[tokio::test]
+async fn test_manual_rebuild_after_indexed_field_type_change() {
+    use datatypes::arrow::datatypes::Int64Type;
+    use store_api::region_request::ModifyColumnType;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("max_row_group_row_count", "4")
+        .insert_option("index.inverted_index.segment_row_count", "1")
+        .build();
+    request.column_metadatas[1]
+        .column_schema
+        .set_inverted_index(true);
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &schema, 0..12).await;
+
+    let [before]: [FileMeta; 1] = current_file_metas(&engine, region_id)
+        .await
+        .try_into()
+        .unwrap();
+    assert_eq!(before.num_row_groups, 3);
+    assert!(before.inverted_index_available());
+    let (_, pruned) = scan_field_for_rebuild_test(&engine, region_id, Some(lit(5.0_f64))).await;
+    assert!(pruned, "the original field index must prune rows");
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::ModifyColumnTypes {
+                    columns: vec![ModifyColumnType {
+                        column_name: "field_0".into(),
+                        target_type: ConcreteDataType::int64_datatype(),
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let started = listener.begin_count();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    // Baseline: the manual selection currently treats the indexed SST as up to date.
+    assert_eq!(listener.begin_count(), started);
+    let [after]: [FileMeta; 1] = current_file_metas(&engine, region_id)
+        .await
+        .try_into()
+        .unwrap();
+    assert_eq!(after.file_id, before.file_id);
+    assert_eq!(after.index_version(), before.index_version());
+
+    // Apply the residual predicate as the query layer does. The unfiltered scan
+    // is the oracle even when the SST reader only performs coarse filtering.
+    let matching_timestamps = |batches: RecordBatches| {
+        let mut timestamps = Vec::new();
+        for batch in batches {
+            let fields = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Int64Type>();
+            let ts = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>();
+            timestamps.extend(
+                (0..fields.len())
+                    .filter(|&i| fields.value(i) == 5)
+                    .map(|i| ts.value(i)),
+            );
+        }
+        timestamps
+    };
+    let (all, _) = scan_field_for_rebuild_test(&engine, region_id, None).await;
+    let expected = matching_timestamps(all);
+    assert_eq!(expected, [5000]);
+    let (filtered, pruned) =
+        scan_field_for_rebuild_test(&engine, region_id, Some(lit(5_i64))).await;
+    assert_eq!(matching_timestamps(filtered), expected);
+    assert!(!pruned, "the old field index is incompatible after ALTER");
+}
+
+async fn scan_field_for_rebuild_test(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    value: Option<Expr>,
+) -> (RecordBatches, bool) {
+    use datafusion::physical_plan::VerboseDisplay;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use store_api::region_engine::{QueryScanContext, RegionScanner};
+
+    let request = ScanRequest {
+        filters: value.map(|v| col("field_0").eq(v)).into_iter().collect(),
+        ..Default::default()
+    };
+    let region = engine.get_region(region_id).unwrap();
+    let scanner = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        request,
+        CacheStrategy::Disabled,
+    )
+    .seq_scan()
+    .await
+    .unwrap();
+    assert_eq!(scanner.properties().num_partitions(), 1);
+    let context = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let stream = scanner
+        .scan_partition(&context, &ExecutionPlanMetricsSet::default(), 0)
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let metrics = format!("{}", VerboseDisplay(scanner));
+    let pruned = metrics.contains("\"rg_inverted_filtered\"")
+        || metrics.contains("\"rows_inverted_filtered\"");
+    (batches, pruned)
+}
+
+#[tokio::test]
 async fn test_index_build_type_manual_consistency() {
     let mut env = TestEnv::with_prefix("test_index_build_type_manual_consistency_").await;
     let listener = Arc::new(IndexBuildListener::default());
