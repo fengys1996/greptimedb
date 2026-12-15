@@ -37,6 +37,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::extension::json::{Json2ExtensionType, is_json2_extension_type};
 use datatypes::prelude::DataType;
+use datatypes::schema::FulltextBackend;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::StreamExt;
 use mito_codec::row_converter::build_primary_key_codec;
@@ -46,6 +47,8 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
+use puffin::file_metadata::FileMetadata;
+use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use snafu::{OptionExt, ResultExt};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
@@ -53,6 +56,7 @@ use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
+use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::result_cache::PredicateKey;
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
@@ -71,12 +75,15 @@ use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierRef, BloomFilterIndexApplyMetrics,
 };
+use crate::sst::index::descriptor::{IndexBlobs, IndexDescriptor};
 use crate::sst::index::fulltext_index::applier::{
     FulltextIndexApplierRef, FulltextIndexApplyMetrics,
 };
+use crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
 use crate::sst::index::inverted_index::applier::{
     InvertedIndexApplierRef, InvertedIndexApplyMetrics,
 };
+use crate::sst::index::puffin_manager::SstPuffinManager;
 use crate::sst::parquet::file_range::{
     FileRangeContext, FileRangeContextRef, PartitionFilterContext, PreFilterMode, RangeBase,
 };
@@ -957,9 +964,13 @@ impl ParquetReaderBuilder {
             return output;
         }
 
+        let Some(footer) = self.index_footer(skip_fields).await else {
+            return output;
+        };
+        let blobs = IndexBlobs::new(&footer);
         let fulltext_filtered = self
             .prune_row_groups_by_fulltext_index(
-                read_format.metadata(),
+                (read_format.metadata(), &blobs),
                 row_group_size,
                 num_row_groups,
                 &mut output,
@@ -972,7 +983,7 @@ impl ParquetReaderBuilder {
         }
 
         self.prune_row_groups_by_inverted_index(
-            read_format.metadata(),
+            (read_format.metadata(), &blobs),
             row_group_size,
             parquet_meta,
             &mut output,
@@ -985,7 +996,7 @@ impl ParquetReaderBuilder {
         }
 
         self.prune_row_groups_by_bloom_filter(
-            read_format.metadata(),
+            (read_format.metadata(), &blobs),
             row_group_size,
             parquet_meta,
             &mut output,
@@ -999,7 +1010,7 @@ impl ParquetReaderBuilder {
 
         if !fulltext_filtered {
             self.prune_row_groups_by_fulltext_bloom(
-                read_format.metadata(),
+                (read_format.metadata(), &blobs),
                 row_group_size,
                 parquet_meta,
                 &mut output,
@@ -1011,10 +1022,68 @@ impl ParquetReaderBuilder {
         output
     }
 
+    /// Open the same index generation used for the payload. All index kinds
+    /// share its footer, including when the file is served from the write cache.
+    async fn index_footer(&self, skip_fields: bool) -> Option<Arc<FileMetadata>> {
+        let file = self.file_handle.meta_ref();
+        let n = if skip_fields { 1 } else { 2 };
+        let (origin, replica) = if file.inverted_index_available()
+            && let Some(applier) = self.inverted_index_appliers[..n].iter().flatten().next()
+        {
+            applier.puffin_managers()
+        } else if file.bloom_filter_index_available()
+            && let Some(applier) = self.bloom_filter_index_appliers[..n]
+                .iter()
+                .flatten()
+                .next()
+        {
+            applier.puffin_managers()
+        } else if file.fulltext_index_available()
+            && let Some(applier) = self.fulltext_index_appliers[..n].iter().flatten().next()
+        {
+            applier.puffin_managers()
+        } else {
+            return None;
+        };
+        let id = self.file_handle.index_id();
+        let read = |manager: &SstPuffinManager| {
+            let manager = manager
+                .clone()
+                .with_puffin_metadata_cache(self.cache_strategy.puffin_metadata_cache().cloned());
+            async move {
+                manager
+                    .reader(&id)
+                    .await?
+                    .with_file_size_hint(Some(file.index_file_size()))
+                    .metadata()
+                    .await
+            }
+        };
+        if let Some(replica) = replica
+            && let Some(write_cache) = self.cache_strategy.write_cache()
+            && write_cache
+                .file_cache()
+                .get(IndexKey::new(
+                    id.region_id(),
+                    id.file_id(),
+                    FileType::Puffin(id.version),
+                ))
+                .await
+                .is_some()
+            && let Ok(metadata) = read(replica).await
+        {
+            return Some(metadata);
+        }
+        read(origin)
+            .await
+            .inspect_err(|err| warn!(err; "Cannot read index footer for {id}"))
+            .ok()
+    }
+
     /// Prunes row groups by fulltext index. Returns `true` if the row groups are pruned.
     async fn prune_row_groups_by_fulltext_index(
         &self,
-        sst_metadata: &RegionMetadataRef,
+        (sst_metadata, blobs): (&RegionMetadataRef, &IndexBlobs<'_>),
         row_group_size: usize,
         num_row_groups: usize,
         output: &mut RowGroupSelection,
@@ -1034,7 +1103,9 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) =
+                index_applier.requests_for_blobs(sst_metadata, blobs, FulltextBackend::Tantivy)
+            else {
                 continue;
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
@@ -1054,6 +1125,7 @@ impl ParquetReaderBuilder {
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let apply_res = index_applier
                 .apply_fine(
+                    blobs,
                     self.file_handle.index_id(),
                     Some(file_size_hint),
                     &requests,
@@ -1092,7 +1164,7 @@ impl ParquetReaderBuilder {
     /// the correctness of the index.
     async fn prune_row_groups_by_inverted_index(
         &self,
-        sst_metadata: &RegionMetadataRef,
+        (sst_metadata, blobs): (&RegionMetadataRef, &IndexBlobs<'_>),
         row_group_size: usize,
         parquet_meta: &ParquetMetaData,
         output: &mut RowGroupSelection,
@@ -1103,6 +1175,17 @@ impl ParquetReaderBuilder {
             return false;
         }
 
+        let Some(blob) = blobs.get(INDEX_BLOB_TYPE) else {
+            return false;
+        };
+        let descriptor = if blob.blob_type == INDEX_BLOB_TYPE {
+            None
+        } else {
+            let Some(descriptor) = IndexDescriptor::from_properties(&blob.properties) else {
+                return false;
+            };
+            Some(descriptor)
+        };
         let num_row_groups = parquet_meta.num_row_groups();
         let total_row_count = parquet_meta.file_metadata().num_rows() as usize;
         let mut pruned = false;
@@ -1114,7 +1197,7 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             let Ok(Some(plan)) = index_applier
-                .plan_for_sst(sst_metadata)
+                .plan_for_sst(sst_metadata, descriptor.as_ref())
                 .inspect_err(|e| warn!(e; "failed to build compatible plan for sst"))
             else {
                 continue;
@@ -1139,6 +1222,7 @@ impl ParquetReaderBuilder {
                 .apply(
                     self.file_handle.index_id(),
                     Some(file_size_hint),
+                    &blob.blob_type,
                     &plan.index_applier,
                     metrics.inverted_index_apply_metrics.as_mut(),
                 )
@@ -1185,7 +1269,7 @@ impl ParquetReaderBuilder {
 
     async fn prune_row_groups_by_bloom_filter(
         &self,
-        sst_metadata: &RegionMetadataRef,
+        (sst_metadata, blobs): (&RegionMetadataRef, &IndexBlobs<'_>),
         row_group_size: usize,
         parquet_meta: &ParquetMetaData,
         output: &mut RowGroupSelection,
@@ -1205,7 +1289,7 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             let Some(compatible_predicates) =
-                index_applier.compatible_predicate_for_sst(sst_metadata)
+                index_applier.predicates_for_blobs(sst_metadata, blobs)
             else {
                 continue;
             };
@@ -1239,6 +1323,7 @@ impl ParquetReaderBuilder {
                 .apply(
                     self.file_handle.index_id(),
                     Some(file_size_hint),
+                    blobs,
                     &compatible_predicates,
                     rgs,
                     metrics.bloom_filter_apply_metrics.as_mut(),
@@ -1275,7 +1360,7 @@ impl ParquetReaderBuilder {
 
     async fn prune_row_groups_by_fulltext_bloom(
         &self,
-        sst_metadata: &RegionMetadataRef,
+        (sst_metadata, blobs): (&RegionMetadataRef, &IndexBlobs<'_>),
         row_group_size: usize,
         parquet_meta: &ParquetMetaData,
         output: &mut RowGroupSelection,
@@ -1295,7 +1380,9 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) =
+                index_applier.requests_for_blobs(sst_metadata, blobs, FulltextBackend::Bloom)
+            else {
                 continue;
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
@@ -1326,6 +1413,7 @@ impl ParquetReaderBuilder {
             });
             let apply_res = index_applier
                 .apply_coarse(
+                    blobs,
                     self.file_handle.index_id(),
                     Some(file_size_hint),
                     rgs,

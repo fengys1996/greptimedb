@@ -2574,7 +2574,7 @@ mod tests {
         let plan = inverted_index_applier
             .as_ref()
             .unwrap()
-            .plan_for_sst(&metadata)
+            .plan_for_sst(&metadata, None)
             .unwrap()
             .unwrap();
         let cached = index_result_cache
@@ -3530,6 +3530,148 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 1);
         assert_eq!(metrics.filter_metrics.rg_inverted_filtered, 0);
         assert_eq!(metrics.filter_metrics.rows_inverted_filtered, 50);
+    }
+
+    /// In one row group, the matching rows cannot be isolated by Parquet min/max.
+    /// Reuse real payloads and change only the Puffin keys and properties, so
+    /// reader compatibility can be tested independently of the production writer.
+    #[tokio::test]
+    async fn test_described_indexes_filter_only_compatible_targets() {
+        use std::collections::BTreeMap;
+
+        use crate::sst::index::descriptor::{IndexDescriptor, described_blob_key};
+        use crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
+        use puffin::file_format::reader::{AsyncReader, PuffinFileReader};
+        use puffin::file_format::writer::{Blob, PuffinFileWriter, SyncWriter};
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let paths = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(sst_region_metadata());
+        let indexer =
+            create_test_indexer_builder(&env, store.clone(), paths.clone(), metadata.clone());
+        let source = new_flat_source_from_record_batches(vec![
+            new_record_batch_by_range(&["a", "d"], 0, 4),
+            new_record_batch_by_range(&["b", "d"], 4, 8),
+            new_record_batch_by_range(&["c", "f"], 8, 12),
+        ]);
+        let mut info = write_flat_sst(
+            store.clone(),
+            metadata.clone(),
+            indexer,
+            paths.clone(),
+            source,
+            &WriteOptions {
+                row_group_size: 12,
+                ..Default::default()
+            },
+        )
+        .await;
+        let path = paths.build_index_file_path(RegionFileId::new(metadata.region_id, info.file_id));
+        let original = store.read(&path).await.unwrap().to_vec();
+        let footer = PuffinFileReader::new(original.clone())
+            .metadata()
+            .await
+            .unwrap();
+        for (compatible_inverted, expected_and) in
+            [(Some(true), 4..8), (Some(false), 0..8), (None, 0..12)]
+        {
+            let mut output = Vec::new();
+            let mut writer = PuffinFileWriter::new(&mut output);
+            for blob in &footer.blobs {
+                let inverted = blob.blob_type == INDEX_BLOB_TYPE;
+                let target = IndexTarget::ColumnId(if inverted { 0 } else { 1 });
+                let data = &original[blob.offset as usize..(blob.offset + blob.length) as usize];
+                let mut properties = blob.properties.clone();
+                if let Some(inverted_matches) = compatible_inverted {
+                    let ty = if inverted == inverted_matches {
+                        ConcreteDataType::string_datatype()
+                    } else {
+                        ConcreteDataType::int64_datatype()
+                    };
+                    IndexDescriptor::new(BTreeMap::from([(target, ty)]))
+                        .write_to(&mut properties)
+                        .unwrap();
+                } else {
+                    // A described key with missing metadata must suppress legacy inference.
+                    writer
+                        .add_blob(Blob {
+                            blob_type: blob.blob_type.clone(),
+                            compressed_data: data,
+                            compression_codec: blob.compression_codec,
+                            properties: properties.clone(),
+                        })
+                        .unwrap();
+                }
+                writer
+                    .add_blob(Blob {
+                        blob_type: described_blob_key(&blob.blob_type),
+                        compressed_data: data,
+                        compression_codec: blob.compression_codec,
+                        properties,
+                    })
+                    .unwrap();
+            }
+            info.index_metadata.file_size = writer.finish().unwrap();
+            store.write(&path, output).await.unwrap();
+
+            let tag0 = col("tag_0").eq(lit("b"));
+            let tag1 = col("tag_1").eq(lit("f"));
+            for (predicate, expected) in [
+                (
+                    tag0.clone().and(col("tag_1").eq(lit("d"))),
+                    expected_and.collect::<Vec<_>>(),
+                ),
+                (tag0.clone().or(tag1), (0..12).collect()),
+            ] {
+                let filters = vec![predicate];
+                let inverted = InvertedIndexApplierBuilder::new(
+                    FILE_DIR.into(),
+                    PathType::Bare,
+                    store.clone(),
+                    &metadata,
+                    HashSet::from([0]),
+                    env.get_puffin_manager(),
+                )
+                .build(&filters)
+                .unwrap()
+                .map(Arc::new);
+                let bloom = BloomFilterIndexApplierBuilder::new(
+                    FILE_DIR.into(),
+                    PathType::Bare,
+                    store.clone(),
+                    &metadata,
+                    env.get_puffin_manager(),
+                )
+                .build(&filters)
+                .unwrap()
+                .map(Arc::new);
+                let reader = ParquetReaderBuilder::new(
+                    FILE_DIR.into(),
+                    PathType::Bare,
+                    create_file_handle_from_sst_info(&info, &metadata),
+                    store.clone(),
+                )
+                .predicate(Some(Predicate::new(filters)))
+                .inverted_index_appliers([inverted, None])
+                .bloom_filter_index_appliers([bloom, None]);
+                let (_, selection) = reader
+                    .build_reader_input(&mut ReaderMetrics::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut start = 0;
+                let mut rows = Vec::new();
+                for selector in selection.get(0).unwrap().iter() {
+                    let end = start + selector.row_count;
+                    if !selector.skip {
+                        rows.extend(start..end);
+                    }
+                    start = end;
+                }
+                assert_eq!(rows, expected);
+            }
+        }
     }
 
     #[tokio::test]

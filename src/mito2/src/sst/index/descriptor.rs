@@ -14,10 +14,12 @@
 
 //! Per-blob type information for rebuilt and newly written SST indexes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use datatypes::prelude::ConcreteDataType;
 use index::target::IndexTarget;
+use puffin::blob_metadata::BlobMetadata;
+use puffin::file_metadata::FileMetadata;
 use serde::{Deserialize, Serialize};
 
 const DESCRIBED_PREFIX: &str = "greptime-described.";
@@ -69,19 +71,69 @@ impl IndexDescriptor {
             .map(|item| (&item.target, &item.data_type))
     }
 
+    /// Returns the encoding type of a target in this blob.
+    pub(crate) fn data_type(&self, target: &IndexTarget) -> Option<&ConcreteDataType> {
+        let index = self
+            .targets
+            .binary_search_by(|entry| entry.target.cmp(target))
+            .ok()?;
+        Some(&self.targets[index].data_type)
+    }
+
     /// Reads the descriptor after the caller has selected the described blob key.
     pub fn from_properties(properties: &HashMap<String, String>) -> Option<Self> {
-        let descriptor: Self = serde_json::from_str(properties.get(DESCRIPTOR_PROPERTY)?).ok()?;
-        let mut unique = HashSet::new();
+        let mut descriptor: Self =
+            serde_json::from_str(properties.get(DESCRIPTOR_PROPERTY)?).ok()?;
+        descriptor
+            .targets
+            .sort_unstable_by(|a, b| a.target.cmp(&b.target));
         if descriptor.targets.is_empty()
-            || !descriptor
+            || descriptor
                 .targets
-                .iter()
-                .all(|item| unique.insert(&item.target))
+                .windows(2)
+                .any(|pair| pair[0].target == pair[1].target)
         {
             return None;
         }
         Some(descriptor)
+    }
+}
+
+/// Lookup within one immutable Puffin footer. Duplicate keys are ambiguous.
+#[derive(Default)]
+pub(crate) struct IndexBlobs<'a> {
+    legacy: HashMap<&'a str, Option<&'a BlobMetadata>>,
+    described: HashMap<&'a str, Option<&'a BlobMetadata>>,
+}
+
+impl<'a> IndexBlobs<'a> {
+    pub(crate) fn new(footer: &'a FileMetadata) -> Self {
+        let mut blobs = Self::default();
+        for blob in &footer.blobs {
+            let (keys, key) = match blob.blob_type.strip_prefix(DESCRIBED_PREFIX) {
+                Some(key) => (&mut blobs.described, key),
+                None => (&mut blobs.legacy, blob.blob_type.as_str()),
+            };
+            keys.entry(key)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(blob));
+        }
+        blobs
+    }
+
+    /// Prefer the described key even when its metadata is malformed.
+    pub(crate) fn get(&self, legacy: &str) -> Option<&'a BlobMetadata> {
+        self.described
+            .get(legacy)
+            .or_else(|| self.legacy.get(legacy))
+            .copied()
+            .flatten()
+    }
+
+    /// The caller has already checked compatibility when preparing the predicates.
+    pub(crate) fn payload_key<'b>(&'b self, legacy: &'b str) -> &'b str {
+        self.get(legacy)
+            .map_or(legacy, |blob| blob.blob_type.as_str())
     }
 }
 

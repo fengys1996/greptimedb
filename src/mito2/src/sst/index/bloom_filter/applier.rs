@@ -49,6 +49,7 @@ use crate::sst::file::RegionIndexId;
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE;
 pub use crate::sst::index::bloom_filter::applier::builder::BloomFilterIndexApplierBuilder;
 use crate::sst::index::column::skipping_target_data_type;
+use crate::sst::index::descriptor::{IndexBlobs, IndexDescriptor};
 use crate::sst::index::puffin_manager::{BlobReader, PuffinManagerFactory, SstPuffinManager};
 use crate::sst::index::{TYPE_BLOOM_FILTER_INDEX, trigger_index_background_download};
 
@@ -146,6 +147,13 @@ pub struct BloomFilterIndexApplier {
 }
 
 impl BloomFilterIndexApplier {
+    pub(crate) fn puffin_managers(&self) -> (&SstPuffinManager, Option<&SstPuffinManager>) {
+        (
+            &self.remote_puffin_manager,
+            self.cached_puffin_manager.as_ref(),
+        )
+    }
+
     /// Creates a new `BloomFilterIndexApplier`.
     ///
     /// For each column, the value will be retained only if it contains __all__ predicates.
@@ -227,6 +235,7 @@ impl BloomFilterIndexApplier {
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
+        blobs: &IndexBlobs<'_>,
         predicates: &BTreeMap<IndexTarget, Vec<InListPredicate>>,
         row_groups: impl Iterator<Item = (usize, bool)>,
         mut metrics: Option<&mut BloomFilterIndexApplyMetrics>,
@@ -253,7 +262,12 @@ impl BloomFilterIndexApplier {
 
         for (target, predicates) in predicates {
             let (file_key, blob) = match self
-                .blob_reader(file_id, target, file_size_hint, metrics.as_deref_mut())
+                .blob_reader(
+                    file_id,
+                    blobs.payload_key(&Self::target_blob_name(target)),
+                    file_size_hint,
+                    metrics.as_deref_mut(),
+                )
                 .await?
             {
                 Some(blob) => blob,
@@ -313,12 +327,12 @@ impl BloomFilterIndexApplier {
     async fn blob_reader(
         &self,
         file_id: RegionIndexId,
-        target: &IndexTarget,
+        blob_name: &str,
         file_size_hint: Option<u64>,
         metrics: Option<&mut BloomFilterIndexApplyMetrics>,
     ) -> Result<Option<(PuffinFileKey<RegionIndexId>, BlobReader)>> {
         let reader = match self
-            .cached_blob_reader(file_id, target, file_size_hint)
+            .cached_blob_reader(file_id, blob_name, file_size_hint)
             .await
         {
             Ok(Some(puffin_reader)) => puffin_reader,
@@ -334,7 +348,7 @@ impl BloomFilterIndexApplier {
                     warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.")
                 }
                 let res = self
-                    .remote_blob_reader(file_id, target, file_size_hint)
+                    .remote_blob_reader(file_id, blob_name, file_size_hint)
                     .await;
                 if let Err(err) = res {
                     // Blob not found means no index for this target.
@@ -355,7 +369,7 @@ impl BloomFilterIndexApplier {
     async fn cached_blob_reader(
         &self,
         file_id: RegionIndexId,
-        target: &IndexTarget,
+        blob_name: &str,
         file_size_hint: Option<u64>,
     ) -> Result<Option<(PuffinFileKey<RegionIndexId>, BlobReader)>> {
         let (Some(file_cache), Some(puffin_manager)) =
@@ -373,14 +387,12 @@ impl BloomFilterIndexApplier {
             return Ok(None);
         };
 
-        let blob_name = Self::target_blob_name(target);
-
         let reader = puffin_manager
             .reader(&file_id)
             .await
             .context(PuffinBuildReaderSnafu)?
             .with_file_size_hint(file_size_hint)
-            .blob(&blob_name)
+            .blob(blob_name)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()
@@ -399,7 +411,7 @@ impl BloomFilterIndexApplier {
     async fn remote_blob_reader(
         &self,
         file_id: RegionIndexId,
-        target: &IndexTarget,
+        blob_name: &str,
         file_size_hint: Option<u64>,
     ) -> Result<(PuffinFileKey<RegionIndexId>, BlobReader)> {
         let path_factory = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
@@ -418,14 +430,12 @@ impl BloomFilterIndexApplier {
             .clone()
             .with_puffin_metadata_cache(self.puffin_metadata_cache.clone());
 
-        let blob_name = Self::target_blob_name(target);
-
         let reader = puffin_manager
             .reader(&file_id)
             .await
             .context(PuffinBuildReaderSnafu)?
             .with_file_size_hint(file_size_hint)
-            .blob(&blob_name)
+            .blob(blob_name)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()
@@ -452,15 +462,41 @@ impl BloomFilterIndexApplier {
     /// Returns compatible bloom filter predicates with the given SST metadata.
     ///
     /// Returns `None` when no compatible predicate remains for this SST.
+    #[cfg(test)]
     pub fn compatible_predicate_for_sst(
         &self,
-        sst_metadata: &RegionMetadataRef,
+        metadata: &RegionMetadataRef,
+    ) -> Option<Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>> {
+        self.compatible_predicates(|target, expected| {
+            skipping_target_data_type(metadata, target).as_ref() == Some(expected)
+        })
+    }
+
+    pub(crate) fn predicates_for_blobs(
+        &self,
+        metadata: &RegionMetadataRef,
+        blobs: &IndexBlobs<'_>,
+    ) -> Option<Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>> {
+        self.compatible_predicates(|target, expected| {
+            let key = Self::target_blob_name(target);
+            blobs.get(&key).is_some_and(|blob| {
+                if blob.blob_type == key {
+                    return skipping_target_data_type(metadata, target).as_ref() == Some(expected);
+                }
+                IndexDescriptor::from_properties(&blob.properties)
+                    .is_some_and(|desc| desc.data_type(target) == Some(expected))
+            })
+        })
+    }
+
+    fn compatible_predicates(
+        &self,
+        compatible: impl Fn(&IndexTarget, &ConcreteDataType) -> bool,
     ) -> Option<Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>> {
         let mut has_type_mismatch = false;
         let mut compatible_targets = Vec::new();
-
         for (target, expected) in &self.expected_predicate_target_types {
-            if skipping_target_data_type(sst_metadata, target).as_ref() != Some(expected) {
+            if !compatible(target, expected) {
                 has_type_mismatch = true;
                 continue;
             }
@@ -650,7 +686,14 @@ mod tests {
                 // Run twice to cover cold reads and cached index reads.
                 for _ in 0..2 {
                     let result = applier
-                        .apply(index_id, None, &predicates, [(4, true)].into_iter(), None)
+                        .apply(
+                            index_id,
+                            None,
+                            &Default::default(),
+                            &predicates,
+                            [(4, true)].into_iter(),
+                            None,
+                        )
                         .await
                         .unwrap();
                     assert!(result[0].1.is_empty());
@@ -673,7 +716,14 @@ mod tests {
             .unwrap();
             let predicates = applier.compatible_predicate_for_sst(&metadata).unwrap();
             let result = applier
-                .apply(index_id, None, &predicates, [(4, true)].into_iter(), None)
+                .apply(
+                    index_id,
+                    None,
+                    &Default::default(),
+                    &predicates,
+                    [(4, true)].into_iter(),
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(result[0].1.len(), 1);
@@ -840,7 +890,14 @@ mod tests {
                     .compatible_predicate_for_sst(&Arc::new(metadata.clone()))
                     .unwrap();
                 applier
-                    .apply(file_id, None, &predicates, row_groups.into_iter(), None)
+                    .apply(
+                        file_id,
+                        None,
+                        &Default::default(),
+                        &predicates,
+                        row_groups.into_iter(),
+                        None,
+                    )
                     .await
                     .unwrap()
                     .into_iter()

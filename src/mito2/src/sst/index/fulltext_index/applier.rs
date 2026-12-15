@@ -21,6 +21,7 @@ use std::time::Instant;
 use common_base::range_read::RangeReader;
 use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
+use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
@@ -46,7 +47,8 @@ use crate::error::{
 };
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
-use crate::sst::index::column::fulltext_target_options;
+use crate::sst::index::column::{fulltext_target, fulltext_target_options};
+use crate::sst::index::descriptor::{IndexBlobs, IndexDescriptor};
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::puffin_manager::{
@@ -151,7 +153,7 @@ pub struct FulltextIndexApplier {
     requests: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
 
     /// Expected fulltext settings from the current schema.
-    expected_options: BTreeMap<IndexTarget, FulltextOptions>,
+    expected_options: BTreeMap<IndexTarget, (ConcreteDataType, FulltextOptions)>,
 
     /// The source of the index.
     index_source: IndexSource,
@@ -163,6 +165,13 @@ pub struct FulltextIndexApplier {
 pub type FulltextIndexApplierRef = Arc<FulltextIndexApplier>;
 
 impl FulltextIndexApplier {
+    pub(crate) fn puffin_managers(&self) -> (&SstPuffinManager, Option<&SstPuffinManager>) {
+        (
+            &self.index_source.remote_puffin_manager,
+            self.index_source.cached_puffin_manager.as_ref(),
+        )
+    }
+
     /// Creates a new `FulltextIndexApplier`.
     pub fn new(
         table_dir: String,
@@ -175,7 +184,7 @@ impl FulltextIndexApplier {
         let expected_options = requests
             .keys()
             .filter_map(|target| {
-                fulltext_target_options(metadata, target)
+                fulltext_target(metadata, target)
                     .inspect_err(|err| warn!(err; "Failed to resolve expected fulltext options for {target:?}"))
                     .ok()
                     .flatten()
@@ -195,21 +204,63 @@ impl FulltextIndexApplier {
 
     /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
     /// Returns `None` when no compatible request remains for this SST.
+    #[cfg(test)]
     pub fn compatible_requests_for_sst(
         &self,
         metadata: &RegionMetadata,
     ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
-        if self
-            .requests
-            .keys()
-            .all(|target| self.is_target_compatible(metadata, target))
-        {
+        self.compatible_requests(|target| self.is_target_compatible(metadata, target))
+    }
+
+    pub(crate) fn requests_for_blobs(
+        &self,
+        metadata: &RegionMetadata,
+        blobs: &IndexBlobs<'_>,
+        backend: FulltextBackend,
+    ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
+        let prefix = match backend {
+            FulltextBackend::Tantivy => INDEX_BLOB_TYPE_TANTIVY,
+            FulltextBackend::Bloom => INDEX_BLOB_TYPE_BLOOM,
+        };
+        self.compatible_requests(|target| {
+            let key = format!("{prefix}-{}", target.encode());
+            let Some(blob) = blobs.get(&key) else {
+                return false;
+            };
+            if blob.blob_type == key {
+                return self.is_target_compatible(metadata, target);
+            }
+            let Some((ty, options)) = self.expected_options.get(target) else {
+                return false;
+            };
+            if options.backend != backend
+                || !IndexDescriptor::from_properties(&blob.properties)
+                    .is_some_and(|desc| desc.data_type(target) == Some(ty))
+            {
+                return false;
+            }
+            // A described fulltext blob must supply its actual tokenizer settings.
+            blob.properties
+                .contains_key(index::fulltext_index::KEY_FULLTEXT_CONFIG)
+                && Config::from_blob_metadata(blob).is_ok_and(|config| {
+                    config.case_sensitive == options.case_sensitive
+                        && (backend == FulltextBackend::Bloom
+                            || config.analyzer == super::fulltext_config(options).analyzer)
+                })
+        })
+    }
+
+    fn compatible_requests(
+        &self,
+        compatible: impl Fn(&IndexTarget) -> bool,
+    ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
+        if self.requests.keys().all(&compatible) {
             return Some(self.requests.clone());
         }
         let requests: BTreeMap<_, _> = self
             .requests
             .iter()
-            .filter(|(target, _)| self.is_target_compatible(metadata, target))
+            .filter(|(target, _)| compatible(target))
             .map(|(target, request)| (target.clone(), request.clone()))
             .collect();
         if requests.is_empty() {
@@ -244,7 +295,7 @@ impl FulltextIndexApplier {
     }
 
     fn is_target_compatible(&self, metadata: &RegionMetadata, target: &IndexTarget) -> bool {
-        let Some(expected) = self.expected_options.get(target) else {
+        let Some((_, expected)) = self.expected_options.get(target) else {
             return false;
         };
         if let IndexTarget::ColumnId(id) = target {
@@ -281,8 +332,9 @@ impl FulltextIndexApplier {
         skip_all,
         fields(file_id = %file_id)
     )]
-    pub async fn apply_fine(
+    pub(crate) async fn apply_fine(
         &self,
+        blobs: &IndexBlobs<'_>,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         requests: &BTreeMap<IndexTarget, FulltextRequest>,
@@ -301,6 +353,7 @@ impl FulltextIndexApplier {
 
             let Some(result) = self
                 .apply_fine_one_column(
+                    blobs,
                     file_size_hint,
                     file_id,
                     target,
@@ -340,6 +393,7 @@ impl FulltextIndexApplier {
 
     async fn apply_fine_one_column(
         &self,
+        blobs: &IndexBlobs<'_>,
         file_size_hint: Option<u64>,
         file_id: RegionIndexId,
         target: &IndexTarget,
@@ -350,7 +404,12 @@ impl FulltextIndexApplier {
         let blob_key = format!("{INDEX_BLOB_TYPE_TANTIVY}-{target_key}");
         let dir = self
             .index_source
-            .dir(file_id, &blob_key, file_size_hint, metrics)
+            .dir(
+                file_id,
+                blobs.payload_key(&blob_key),
+                file_size_hint,
+                metrics,
+            )
             .await?;
 
         let dir = match &dir {
@@ -364,10 +423,13 @@ impl FulltextIndexApplier {
         // JSON path fulltext settings can change after the SST is written. Check the rebuilt
         // Tantivy index's analyzer and case sensitivity against the query before pruning rows.
         if matches!(target, IndexTarget::JsonPath(_))
-            && !self.expected_options.get(target).is_some_and(|options| {
-                options.backend == FulltextBackend::Tantivy
-                    && super::fulltext_config(options) == config
-            })
+            && !self
+                .expected_options
+                .get(target)
+                .is_some_and(|(_, options)| {
+                    options.backend == FulltextBackend::Tantivy
+                        && super::fulltext_config(options) == config
+                })
         {
             return Ok(None);
         }
@@ -418,8 +480,9 @@ impl FulltextIndexApplier {
         skip_all,
         fields(file_id = %file_id)
     )]
-    pub async fn apply_coarse(
+    pub(crate) async fn apply_coarse(
         &self,
+        blobs: &IndexBlobs<'_>,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         row_groups: impl Iterator<Item = (usize, bool)>,
@@ -442,6 +505,7 @@ impl FulltextIndexApplier {
 
             applied |= self
                 .apply_coarse_one_column(
+                    blobs,
                     file_id,
                     file_size_hint,
                     target,
@@ -473,6 +537,7 @@ impl FulltextIndexApplier {
 
     async fn apply_coarse_one_column(
         &self,
+        blobs: &IndexBlobs<'_>,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         target: &IndexTarget,
@@ -484,7 +549,12 @@ impl FulltextIndexApplier {
         let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
         let Some((file_key, reader)) = self
             .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics.as_deref_mut())
+            .blob(
+                file_id,
+                blobs.payload_key(&blob_key),
+                file_size_hint,
+                metrics.as_deref_mut(),
+            )
             .await?
         else {
             return Ok(false);
@@ -954,6 +1024,83 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
+
+    #[test]
+    fn test_described_fulltext_checks_blob_settings_before_pruning() {
+        use crate::sst::index::descriptor::described_blob_key;
+        use puffin::blob_metadata::BlobMetadataBuilder;
+        use puffin::file_metadata::FileMetadata;
+
+        let (_dir, factory) = PuffinManagerFactory::new_for_test_block("described_fulltext");
+        let target = IndexTarget::new_json_path(3, vec!["message".into()]).unwrap();
+        for (backend, prefix) in [
+            (FulltextBackend::Bloom, INDEX_BLOB_TYPE_BLOOM),
+            (FulltextBackend::Tantivy, INDEX_BLOB_TYPE_TANTIVY),
+        ] {
+            let options = FulltextOptions {
+                enable: true,
+                backend: backend.clone(),
+                ..Default::default()
+            };
+            let current = json_metadata(Some(options.clone()));
+            let sst = json_metadata(None);
+            let applier = FulltextIndexApplier::new(
+                "test".into(),
+                PathType::Bare,
+                ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+                BTreeMap::from([(target.clone(), FulltextRequest::default())]),
+                factory.clone(),
+                &current,
+            );
+            let mut blob = BlobMetadataBuilder::default()
+                .blob_type(described_blob_key(&format!("{prefix}-{}", target.encode())))
+                .offset(4)
+                .length(1)
+                .build()
+                .unwrap();
+            IndexDescriptor::new(BTreeMap::from([(
+                target.clone(),
+                ConcreteDataType::string_datatype(),
+            )]))
+            .write_to(&mut blob.properties)
+            .unwrap();
+            for (config, compatible) in [
+                (None, false),
+                (Some(super::super::fulltext_config(&options)), true),
+                (
+                    Some(Config {
+                        case_sensitive: !options.case_sensitive,
+                        ..super::super::fulltext_config(&options)
+                    }),
+                    false,
+                ),
+                (
+                    Some(Config {
+                        analyzer: Analyzer::Chinese,
+                        ..super::super::fulltext_config(&options)
+                    }),
+                    backend == FulltextBackend::Bloom,
+                ),
+            ] {
+                if let Some(config) = config {
+                    blob.properties.insert(
+                        index::fulltext_index::KEY_FULLTEXT_CONFIG.into(),
+                        serde_json::to_string(&config).unwrap(),
+                    );
+                }
+                let footer = FileMetadata {
+                    blobs: vec![blob.clone()],
+                    properties: Default::default(),
+                };
+                assert_eq!(
+                    applier
+                        .requests_for_blobs(&sst, &IndexBlobs::new(&footer), backend.clone())
+                        .is_some(),
+                    compatible
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_json_fulltext_sst_compatibility() {

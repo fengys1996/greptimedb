@@ -829,7 +829,13 @@ mod tests {
                                 .unwrap();
                             assert!(
                                 changed_applier
-                                    .apply_fine(index_id, None, &compatible, None)
+                                    .apply_fine(
+                                        &Default::default(),
+                                        index_id,
+                                        None,
+                                        &compatible,
+                                        None
+                                    )
                                     .await
                                     .unwrap()
                                     .is_none()
@@ -849,7 +855,13 @@ mod tests {
                         match backend {
                             FulltextBackend::Tantivy => {
                                 let rows = applier
-                                    .apply_fine(index_id, None, &requests, None)
+                                    .apply_fine(
+                                        &Default::default(),
+                                        index_id,
+                                        None,
+                                        &requests,
+                                        None,
+                                    )
                                     .await
                                     .unwrap()
                                     .unwrap();
@@ -861,6 +873,7 @@ mod tests {
                             FulltextBackend::Bloom => {
                                 let ranges = applier
                                     .apply_coarse(
+                                        &Default::default(),
                                         index_id,
                                         None,
                                         [(4, true)].into_iter(),
@@ -1128,7 +1141,7 @@ mod tests {
             async move {
                 match backend {
                     FulltextBackend::Tantivy => applier
-                        .apply_fine(index_id, None, &requests, None)
+                        .apply_fine(&Default::default(), index_id, None, &requests, None)
                         .await
                         .unwrap(),
                     FulltextBackend::Bloom => {
@@ -1136,7 +1149,14 @@ mod tests {
                         let row_groups = (0..coarse_mask.len()).map(|i| (1, coarse_mask[i]));
                         // row group id == row id
                         let resp = applier
-                            .apply_coarse(index_id, None, row_groups, &requests, None)
+                            .apply_coarse(
+                                &Default::default(),
+                                index_id,
+                                None,
+                                row_groups,
+                                &requests,
+                                None,
+                            )
                             .await
                             .unwrap();
                         resp.map(|r| {

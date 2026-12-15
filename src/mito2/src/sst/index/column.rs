@@ -200,6 +200,14 @@ pub(crate) fn fulltext_target_options(
     metadata: &RegionMetadata,
     target: &IndexTarget,
 ) -> Result<Option<FulltextOptions>> {
+    Ok(fulltext_target(metadata, target)?.map(|(_, options)| options))
+}
+
+/// Returns both the query-side logical type and enabled fulltext configuration.
+pub(crate) fn fulltext_target(
+    metadata: &RegionMetadata,
+    target: &IndexTarget,
+) -> Result<Option<(ConcreteDataType, FulltextOptions)>> {
     let path = match target {
         IndexTarget::ColumnId(id) => {
             let Some(column) = metadata.column_by_id(*id) else {
@@ -214,7 +222,11 @@ pub(crate) fn fulltext_target_options(
                 .with_context(|_| IndexOptionsSnafu {
                     column_name: &column.column_schema.name,
                 })
-                .map(|options| options.filter(|options| options.enable));
+                .map(|options| {
+                    options
+                        .filter(|options| options.enable)
+                        .map(|options| (column.column_schema.data_type.clone(), options))
+                });
         }
         IndexTarget::JsonPath(path) => path,
     };
@@ -239,8 +251,12 @@ pub(crate) fn fulltext_target_options(
         .type_hints()
         .iter()
         .find(|hint| hint.path == path.path() && hint.data_type.is_string())
-        .and_then(|hint| hint.fulltext_index.clone())
-        .filter(|options| options.enable))
+        .and_then(|hint| {
+            hint.fulltext_index
+                .clone()
+                .filter(|options| options.enable)
+                .map(|options| (hint.data_type.clone(), options))
+        }))
 }
 
 #[cfg(test)]

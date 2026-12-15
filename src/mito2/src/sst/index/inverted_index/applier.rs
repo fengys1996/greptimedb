@@ -47,6 +47,8 @@ use crate::error::{
 };
 use crate::metrics::{INDEX_APPLY_ELAPSED, INDEX_APPLY_MEMORY_USAGE};
 use crate::sst::file::RegionIndexId;
+use crate::sst::index::descriptor::IndexDescriptor;
+#[cfg(test)]
 use crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
 use crate::sst::index::puffin_manager::{BlobReader, PuffinManagerFactory, SstPuffinManager};
 use crate::sst::index::{TYPE_INVERTED_INDEX, trigger_index_background_download};
@@ -159,6 +161,13 @@ pub(crate) struct SstApplyPlan {
 }
 
 impl InvertedIndexApplier {
+    pub(crate) fn puffin_managers(&self) -> (&SstPuffinManager, Option<&SstPuffinManager>) {
+        (
+            &self.remote_puffin_manager,
+            self.cached_puffin_manager.as_ref(),
+        )
+    }
+
     /// Creates a new `InvertedIndexApplier`.
     pub fn new(
         table_dir: String,
@@ -234,6 +243,7 @@ impl InvertedIndexApplier {
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
+        blob_key: &str,
         index_applier: &PredicatesIndexApplier,
         mut metrics: Option<&mut InvertedIndexApplyMetrics>,
     ) -> Result<ApplyOutput> {
@@ -246,14 +256,18 @@ impl InvertedIndexApplier {
         };
 
         let mut cache_miss = 0;
-        let (file_key, blob) = match self.cached_blob_reader(file_id, file_size_hint).await {
+        let (file_key, blob) = match self
+            .cached_blob_reader(file_id, file_size_hint, blob_key)
+            .await
+        {
             Ok(Some(puffin_reader)) => puffin_reader,
             other => {
                 cache_miss += 1;
                 if let Err(err) = other {
                     warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.")
                 }
-                self.remote_blob_reader(file_id, file_size_hint).await?
+                self.remote_blob_reader(file_id, file_size_hint, blob_key)
+                    .await?
             }
         };
 
@@ -310,6 +324,7 @@ impl InvertedIndexApplier {
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
+        blob_key: &str,
     ) -> Result<Option<(PuffinFileKey<RegionIndexId>, BlobReader)>> {
         let (Some(file_cache), Some(puffin_manager)) =
             (&self.file_cache, &self.cached_puffin_manager)
@@ -332,7 +347,7 @@ impl InvertedIndexApplier {
             .await
             .context(PuffinBuildReaderSnafu)?
             .with_file_size_hint(file_size_hint)
-            .blob(INDEX_BLOB_TYPE)
+            .blob(blob_key)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()
@@ -346,6 +361,7 @@ impl InvertedIndexApplier {
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
+        blob_key: &str,
     ) -> Result<(PuffinFileKey<RegionIndexId>, BlobReader)> {
         let path_factory = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
 
@@ -368,7 +384,7 @@ impl InvertedIndexApplier {
             .await
             .context(PuffinBuildReaderSnafu)?
             .with_file_size_hint(file_size_hint)
-            .blob(INDEX_BLOB_TYPE)
+            .blob(blob_key)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()
@@ -380,7 +396,11 @@ impl InvertedIndexApplier {
     /// Builds a per-SST apply plan.
     ///
     /// Returns `None` when no compatible predicate remains for this SST.
-    pub fn plan_for_sst(&self, sst_metadata: &RegionMetadataRef) -> Result<Option<SstApplyPlan>> {
+    pub fn plan_for_sst(
+        &self,
+        sst_metadata: &RegionMetadataRef,
+        descriptor: Option<&IndexDescriptor>,
+    ) -> Result<Option<SstApplyPlan>> {
         let mut compatible_predicates = BTreeMap::new();
         let mut has_type_mismatch = false;
 
@@ -389,12 +409,15 @@ impl InvertedIndexApplier {
                 has_type_mismatch = true;
                 continue;
             };
-            let actual = index_target_data_type(sst_metadata, target);
-            // JSON paths require a matching type hint in this SST. Ordinary missing
-            // columns retain the missing-index fallback for added columns with defaults.
-            let compatible = match target {
-                IndexTarget::ColumnId(_) => actual.as_ref().is_none_or(|ty| ty == expected),
-                IndexTarget::JsonPath(_) => actual.as_ref() == Some(expected),
+            let compatible = if let Some(descriptor) = descriptor {
+                descriptor.data_type(target) == Some(expected)
+            } else {
+                let actual = index_target_data_type(sst_metadata, target);
+                // Legacy ordinary columns retain the missing-index fallback for defaults.
+                match target {
+                    IndexTarget::ColumnId(_) => actual.as_ref().is_none_or(|ty| ty == expected),
+                    IndexTarget::JsonPath(_) => actual.as_ref() == Some(expected),
+                }
             };
             if !compatible {
                 has_type_mismatch = true;
@@ -513,7 +536,7 @@ mod tests {
         )
         .unwrap();
         let plan = sst_index_applier
-            .plan_for_sst(&mock_region_metadata())
+            .plan_for_sst(&mock_region_metadata(), None)
             .unwrap();
         assert!(plan.is_some());
     }
@@ -546,9 +569,21 @@ mod tests {
         )
         .unwrap();
         let plan = sst_index_applier
-            .plan_for_sst(&mock_region_metadata())
+            .plan_for_sst(&mock_region_metadata(), None)
             .unwrap();
         assert!(plan.is_none());
+
+        // A rebuilt blob can encode the query type even though the SST still has the old type.
+        let descriptor = IndexDescriptor::new(BTreeMap::from([(
+            IndexTarget::ColumnId(1),
+            ConcreteDataType::int64_datatype(),
+        )]));
+        assert!(
+            sst_index_applier
+                .plan_for_sst(&mock_region_metadata(), Some(&descriptor))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -598,11 +633,11 @@ mod tests {
         )
         .unwrap();
         let plan = sst_index_applier
-            .plan_for_sst(&mock_region_metadata())
+            .plan_for_sst(&mock_region_metadata(), None)
             .unwrap()
             .unwrap();
         let res = sst_index_applier
-            .apply(index_id, None, &plan.index_applier, None)
+            .apply(index_id, None, INDEX_BLOB_TYPE, &plan.index_applier, None)
             .await;
         assert!(format!("{:?}", res.unwrap_err()).contains("Blob not found"));
     }
