@@ -152,6 +152,14 @@ impl StatementExecutor {
         let table_id = info.table_id();
         let format = Format::try_from(&req.with).context(error::ParseFileFormatSnafu)?;
 
+        let iceberg = if super::iceberg_copy::validate_options(&req.with, &format)? {
+            let Some(schema) = super::iceberg_copy::schema(&table.schema(), &table_ref) else {
+                return Ok(timer.finish(req.table_name, 0));
+            };
+            Some(schema)
+        } else {
+            None
+        };
         let df_table_ref = DfTableReference::from(table_ref);
 
         let filters = table
@@ -209,6 +217,18 @@ impl StatementExecutor {
         } = &req;
 
         debug!("Copy table: {table_id} to location: {location}");
+        if let Some(schema) = iceberg {
+            let (store, path) = copy_destination(
+                location,
+                connection,
+                &self.local_file_access,
+                &self.remote_storage_access,
+                timer.written_bytes(),
+            )
+            .await?;
+            let rows = super::iceberg_copy::write(output, schema, store, &path, table_ref).await?;
+            return Ok(timer.finish(req.table_name, rows));
+        }
         let rows = Self::copy_to_file_managed(
             &self.local_file_access,
             &self.remote_storage_access,
@@ -280,22 +300,14 @@ impl StatementExecutor {
             .await;
         }
 
-        let backend = build_backend_for_write_with_path(
+        let (store, filename) = copy_destination(
             location,
             connection,
             local_file_access,
             remote_storage_access,
+            written,
         )
-        .await
-        .context(error::BuildBackendSnafu)?;
-        let filename = backend
-            .object_path
-            .with_context(|| error::UnexpectedSnafu {
-                violated: format!("Expected filename, path: {location}"),
-            })?;
-        let store = backend
-            .object_store
-            .layer(WrittenBytesLayer::new(written.clone()));
+        .await?;
         if let Some((budget, token)) = managed {
             stream_to_managed_parquet_with_packed(
                 stream,
@@ -311,6 +323,32 @@ impl StatementExecutor {
             Self::stream_to_file(stream, format, store, &filename).await
         }
     }
+}
+
+async fn copy_destination(
+    location: &str,
+    connection: &HashMap<String, String>,
+    local_file_access: &LocalFileAccess,
+    remote_storage_access: &RemoteStorageAccess,
+    written: &Arc<AtomicU64>,
+) -> Result<(ObjectStore, String)> {
+    let backend = build_backend_for_write_with_path(
+        location,
+        connection,
+        local_file_access,
+        remote_storage_access,
+    )
+    .await
+    .context(error::BuildBackendSnafu)?;
+    let filename = backend
+        .object_path
+        .with_context(|| error::UnexpectedSnafu {
+            violated: format!("Expected filename, path: {location}"),
+        })?;
+    let store = backend
+        .object_store
+        .layer(WrittenBytesLayer::new(written.clone()));
+    Ok((store, filename))
 }
 
 /// File destinations own their object key; packed streams use their writer's stream name.

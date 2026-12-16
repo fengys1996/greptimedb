@@ -96,7 +96,32 @@ impl ParquetFileWriter {
         limits: Option<ParquetWriterLimits>,
         creation: ParquetCreationPolicy,
     ) -> Result<Self> {
-        let encoder = build_encoder(schema, limits, path)?;
+        let encoder = build_encoder(schema, limits, path, Encoding::DELTA_BINARY_PACKED)?;
+        Self::open_object(encoder, store, path, concurrency, limits, creation).await
+    }
+
+    /// Spark's Iceberg vectorized reader cannot decode DELTA_BINARY_PACKED timestamps.
+    pub async fn open_iceberg(schema: SchemaRef, store: ObjectStore, path: &str) -> Result<Self> {
+        let encoder = build_encoder(schema, None, path, Encoding::PLAIN)?;
+        Self::open_object(
+            encoder,
+            store,
+            path,
+            1,
+            None,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+    }
+
+    async fn open_object(
+        encoder: ArrowWriter<Vec<u8>>,
+        store: ObjectStore,
+        path: &str,
+        concurrency: usize,
+        limits: Option<ParquetWriterLimits>,
+        creation: ParquetCreationPolicy,
+    ) -> Result<Self> {
         let sink = store
             .writer_with(path)
             .concurrent(concurrency)
@@ -126,7 +151,12 @@ impl ParquetFileWriter {
     ) -> Result<Self> {
         let path = packed.path().to_owned();
         Ok(Self {
-            encoder: Some(build_encoder(schema, limits, &path)?),
+            encoder: Some(build_encoder(
+                schema,
+                limits,
+                &path,
+                Encoding::DELTA_BINARY_PACKED,
+            )?),
             sink: ParquetSink::Packed(Box::new(packed)),
             rows: 0,
             path,
@@ -270,6 +300,7 @@ fn build_encoder(
     schema: SchemaRef,
     limits: Option<ParquetWriterLimits>,
     path: &str,
+    timestamp_encoding: Encoding,
 ) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
@@ -291,7 +322,7 @@ fn build_encoder(
             let column = ColumnPath::new(vec![field.name().clone()]);
             props = props
                 .set_column_dictionary_enabled(column.clone(), false)
-                .set_column_encoding(column, Encoding::DELTA_BINARY_PACKED);
+                .set_column_encoding(column, timestamp_encoding);
         }
     }
     let encoder = ArrowWriter::try_new(Vec::new(), schema, Some(props.build()))

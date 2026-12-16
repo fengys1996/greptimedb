@@ -26,6 +26,12 @@ use crate::error::schema_candidates_hint;
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
+    #[snafu(display("Iceberg export failed: {reason}"))]
+    Iceberg {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("Packed Metric export requires Parquet"))]
     MetricExportRequiresParquet {
         #[snafu(implicit)]
@@ -253,7 +259,7 @@ impl ErrorExt for Error {
             | Error::UnexpectedValueType { .. }
             | Error::UrlParse { .. } => StatusCode::Internal,
 
-            Error::Io { .. } => StatusCode::External,
+            Error::Iceberg { .. } | Error::Io { .. } => StatusCode::External,
 
             Error::Database { error, .. } => error.status_code(),
 

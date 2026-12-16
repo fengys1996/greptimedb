@@ -78,9 +78,9 @@ impl StatementExecutor {
             warn!("{warning}");
         }
 
-        let suffix = Format::try_from(&req.with)
-            .context(error::ParseFileFormatSnafu)?
-            .suffix();
+        let format = Format::try_from(&req.with).context(error::ParseFileFormatSnafu)?;
+        super::iceberg_copy::validate_options(&req.with, &format)?;
+        let suffix = format.suffix();
 
         let outputs = prepare_database_export_files(
             &req.location,

@@ -55,6 +55,8 @@ use crate::database::{DatabaseClient, parse_proxy_opts};
 pub enum ExportV2Command {
     /// Create a new snapshot.
     Create(ExportCreateCommand),
+    /// Append a time window to Iceberg V2 tables without a backup manifest.
+    Iceberg(super::iceberg::IcebergCommand),
     /// List snapshots under a parent location.
     List(ExportListCommand),
     /// Verify snapshot integrity.
@@ -67,6 +69,7 @@ impl ExportV2Command {
     pub async fn build(&self) -> std::result::Result<Box<dyn Tool>, BoxedError> {
         match self {
             ExportV2Command::Create(cmd) => cmd.build().await,
+            ExportV2Command::Iceberg(cmd) => Ok(Box::new(cmd.clone())),
             ExportV2Command::List(cmd) => cmd.build().await,
             ExportV2Command::Verify(cmd) => cmd.build().await,
             ExportV2Command::Delete(cmd) => cmd.build().await,

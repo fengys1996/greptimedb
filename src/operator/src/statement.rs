@@ -26,6 +26,7 @@ mod dml;
 pub mod export_database;
 pub mod export_logical_tables;
 mod export_timing;
+mod iceberg_copy;
 pub mod import_packed;
 mod kill;
 pub mod semantic_graph;

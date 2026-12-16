@@ -321,6 +321,33 @@ pub struct OpenDalStorage {
 }
 
 impl OpenDalStorage {
+    pub(super) fn parquet_reader(
+        &self,
+        path: String,
+    ) -> common_datasource::file_format::parquet::LazyParquetFileReader {
+        common_datasource::file_format::parquet::LazyParquetFileReader::new(
+            self.object_store.clone(),
+            path,
+            None,
+        )
+    }
+
+    /// Local readers must see either the old or new pointer, never a truncated file.
+    pub(super) async fn publish_version(&self, path: &str, version: u64) -> Result<()> {
+        let value = version.to_string();
+        if !self.target_uri.starts_with("file:") {
+            return self.write_text(path, &value).await;
+        }
+        let temp = format!("{path}.{}", uuid::Uuid::new_v4());
+        self.write_text(&temp, &value).await?;
+        self.object_store
+            .rename(&temp, path)
+            .await
+            .with_context(|_| StorageOperationSnafu {
+                operation: format!("publish {path}"),
+            })
+    }
+
     fn new_operator_rooted(object_store: ObjectStore, target_uri: &str) -> Self {
         Self {
             object_store,
@@ -551,7 +578,7 @@ impl OpenDalStorage {
     }
 
     /// Reads a file as bytes.
-    async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+    pub(super) async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let data = self
             .object_store
             .read(path)
@@ -574,7 +601,7 @@ impl OpenDalStorage {
     }
 
     /// Writes bytes to a file.
-    async fn write_file(&self, path: &str, data: Vec<u8>) -> Result<()> {
+    pub(super) async fn write_file(&self, path: &str, data: Vec<u8>) -> Result<()> {
         let mut writer = self
             .object_store
             .writer_with(path)

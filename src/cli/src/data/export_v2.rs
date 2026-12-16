@@ -55,6 +55,7 @@ mod coordinator;
 pub(crate) mod data;
 pub mod error;
 pub mod extractor;
+mod iceberg;
 pub mod manifest;
 pub mod schema;
 pub use command::ExportV2Command;

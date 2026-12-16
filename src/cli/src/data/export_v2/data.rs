@@ -35,6 +35,7 @@ pub(super) struct CopyOptions {
     pub(super) time_range: TimeRange,
     pub(super) parallelism: usize,
     pub(super) packed: bool,
+    pub(super) iceberg: bool,
 }
 
 pub(super) struct CopyTarget {
@@ -245,6 +246,9 @@ pub(crate) async fn execute_copy_database_from(
 
 fn build_with_options(options: &CopyOptions) -> String {
     let mut parts = vec![format!("FORMAT='{}'", options.format)];
+    if options.iceberg {
+        parts.push("ICEBERG_COMPATIBLE='true'".to_string());
+    }
     if options.packed {
         parts.push("experimental_metric_export='true'".to_string());
         parts.push("metric_data_layout='packed'".to_string());
@@ -474,6 +478,7 @@ mod tests {
             time_range: TimeRange::unbounded(),
             parallelism: 1,
             packed: false,
+            iceberg: false,
         };
 
         let output = execute_copy_database(&client, "greptime", "public", &target, &options)
@@ -503,6 +508,7 @@ mod tests {
             time_range: TimeRange::unbounded(),
             parallelism: 2,
             packed: false,
+            iceberg: false,
         };
         assert_eq!(
             build_with_options(&options),

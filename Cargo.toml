@@ -182,6 +182,7 @@ hyper = "1.1"
 hyper-util = "0.1"
 hyperloglogplus = "0.4"
 icu_properties = "2.0.1"
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "8193cce4b3cfe4608738cdf36e0ddf74a15a415b" }
 indicatif = "0.17"
 intern-arc = "0.6.2"
 itertools = "0.14"
