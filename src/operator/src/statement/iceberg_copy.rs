@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lossless, flat Parquet projection for Iceberg V2.
+//! Lossless, flat Parquet projection for Iceberg V2 and V3.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -36,29 +36,45 @@ use table::table_reference::TableReference;
 
 use crate::error::{self, Result};
 
-pub(super) fn validate_options(options: &HashMap<String, String>, format: &Format) -> Result<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Version {
+    V2,
+    V3,
+}
+
+pub(super) fn validate_options(
+    options: &HashMap<String, String>,
+    format: &Format,
+) -> Result<Option<Version>> {
     let key = "iceberg_compatible";
     let Some(value) = options.get(key) else {
-        return Ok(false);
+        return Ok(None);
     };
     if value.eq_ignore_ascii_case("false") {
-        return Ok(false);
+        return Ok(None);
     }
-    if !value.eq_ignore_ascii_case("true") || !matches!(format, Format::Parquet(_)) {
+    if !matches!(format, Format::Parquet(_)) {
         return error::InvalidCopyParameterSnafu { key, value }.fail();
     }
-    Ok(true)
+    if value.eq_ignore_ascii_case("true") {
+        Ok(Some(Version::V2))
+    } else if value.eq_ignore_ascii_case("v3") {
+        Ok(Some(Version::V3))
+    } else {
+        error::InvalidCopyParameterSnafu { key, value }.fail()
+    }
 }
 
 pub(super) fn schema(
+    version: Version,
     source: &datatypes::schema::Schema,
     table: &TableReference<'_>,
 ) -> Option<SchemaRef> {
     let mut fields = Vec::new();
     for (index, column) in source.column_schemas().iter().enumerate() {
-        let Some(target) = target_type(&column.data_type) else {
+        let Some(target) = target_type(&column.data_type, version) else {
             warn!(
-                "Skipping Iceberg export of {table}: column={}, type={}, reason=unsupported Iceberg V2 type",
+                "Skipping Iceberg export of {table}: column={}, type={}, reason=unsupported Iceberg {version:?} type",
                 column.name, column.data_type
             );
             return None;
@@ -142,7 +158,7 @@ pub(super) async fn write(
     result.map(|_| 0)
 }
 
-fn target_type(source: &Type) -> Option<DataType> {
+fn target_type(source: &Type, version: Version) -> Option<DataType> {
     match source {
         Type::Boolean(_)
         | Type::Int32(_)
@@ -156,7 +172,9 @@ fn target_type(source: &Type) -> Option<DataType> {
         Type::Int8(_) | Type::Int16(_) | Type::UInt8(_) | Type::UInt16(_) => Some(DataType::Int32),
         Type::UInt32(_) => Some(DataType::Int64),
         Type::UInt64(_) => Some(DataType::Decimal128(20, 0)),
-        Type::Timestamp(TimestampType::Nanosecond(_)) => None,
+        Type::Timestamp(TimestampType::Nanosecond(_)) => {
+            (version == Version::V3).then(|| source.as_arrow_type())
+        }
         Type::Timestamp(_) => Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
         _ => None,
     }
@@ -195,17 +213,30 @@ mod tests {
     fn compatibility_is_opt_in_and_parquet_only() {
         let format = Format::Parquet(Default::default());
         let mut options = HashMap::new();
-        assert!(!validate_options(&options, &format).unwrap());
+        assert_eq!(validate_options(&options, &format).unwrap(), None);
         options.insert("iceberg_compatible".to_string(), "true".to_string());
-        assert!(validate_options(&options, &format).unwrap());
+        assert_eq!(
+            validate_options(&options, &format).unwrap(),
+            Some(Version::V2)
+        );
+        options.insert("iceberg_compatible".to_string(), "v3".to_string());
+        assert_eq!(
+            validate_options(&options, &format).unwrap(),
+            Some(Version::V3)
+        );
         assert!(validate_options(&options, &Format::Csv(Default::default())).is_err());
         options.insert("iceberg_compatible".to_string(), "yes".to_string());
         assert!(validate_options(&options, &format).is_err());
     }
 
     #[test]
-    fn rejects_nanoseconds_before_scanning() {
-        assert!(target_type(&Type::timestamp_nanosecond_datatype()).is_none());
+    fn nanoseconds_require_v3() {
+        let ns = Type::timestamp_nanosecond_datatype();
+        assert!(target_type(&ns, Version::V2).is_none());
+        assert_eq!(
+            target_type(&ns, Version::V3),
+            Some(DataType::Timestamp(TimeUnit::Nanosecond, None))
+        );
     }
 
     #[tokio::test]
@@ -223,7 +254,7 @@ mod tests {
             Type::timestamp_millisecond_datatype(),
             false,
         )]));
-        let target = schema(&source, &table).unwrap();
+        let target = schema(Version::V2, &source, &table).unwrap();
         let batches = [1, i64::MAX]
             .into_iter()
             .map(|value| {

@@ -55,7 +55,7 @@ use crate::database::{DatabaseClient, parse_proxy_opts};
 pub enum ExportV2Command {
     /// Create a new snapshot.
     Create(ExportCreateCommand),
-    /// Append a time window to Iceberg V2 tables without a backup manifest.
+    /// Append a time window to Iceberg V2 or V3 tables without a backup manifest.
     Iceberg(super::iceberg::IcebergCommand),
     /// List snapshots under a parent location.
     List(ExportListCommand),

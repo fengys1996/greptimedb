@@ -509,7 +509,7 @@ async fn export_chunk(
     let scheme = StorageScheme::from_uri(context.snapshot_uri)?;
     let needs_dir = matches!(scheme, StorageScheme::File);
     let copy_options = CopyOptions {
-        iceberg: false,
+        iceberg: None,
         format: context.format,
         time_range: time_range.clone(),
         parallelism: context.parallelism,

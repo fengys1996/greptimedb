@@ -152,8 +152,11 @@ impl StatementExecutor {
         let table_id = info.table_id();
         let format = Format::try_from(&req.with).context(error::ParseFileFormatSnafu)?;
 
-        let iceberg = if super::iceberg_copy::validate_options(&req.with, &format)? {
-            let Some(schema) = super::iceberg_copy::schema(&table.schema(), &table_ref) else {
+        let iceberg = if let Some(version) =
+            super::iceberg_copy::validate_options(&req.with, &format)?
+        {
+            let Some(schema) = super::iceberg_copy::schema(version, &table.schema(), &table_ref)
+            else {
                 return Ok(timer.finish(req.table_name, 0));
             };
             Some(schema)

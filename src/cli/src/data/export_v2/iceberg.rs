@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-writer, unpartitioned Iceberg V2 export. Each COPY owns a fresh directory.
+//! Single-writer, unpartitioned Iceberg V2/V3 export. Each COPY owns a fresh directory.
 use std::fmt::Display;
 use std::time::Duration;
 
@@ -42,8 +42,19 @@ use crate::data::path::{data_dir_for_schema_chunk, encode_path_segment};
 use crate::data::snapshot_storage::{OpenDalStorage, SnapshotStorage, validate_snapshot_uri};
 use crate::database::DatabaseClient;
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(super) enum Version {
+    #[value(name = "2")]
+    V2,
+    #[value(name = "3")]
+    V3,
+}
+
 #[derive(Debug, Clone, Parser)]
 pub struct IcebergCommand {
+    /// Iceberg table format. Existing tables must match.
+    #[clap(long, value_enum, default_value = "2")]
+    format_version: Version,
     /// GreptimeDB HTTP address.
     #[clap(long)]
     addr: String,
@@ -89,7 +100,7 @@ impl IcebergCommand {
             time_range,
             parallelism: self.parallelism,
             packed: false,
-            iceberg: true,
+            iceberg: Some(self.format_version),
         };
         let client = DatabaseClient::new(
             self.addr.clone(),
@@ -133,14 +144,24 @@ impl IcebergCommand {
                     encode_path_segment(schema),
                     encode_path_segment(name)
                 );
-                append(&storage, root, &table, &path).await?;
+                append(&storage, root, &table, &path, self.format_version).await?;
             }
         }
         Ok(())
     }
 }
 
-async fn append(storage: &OpenDalStorage, root: &str, table: &str, path: &str) -> Result<()> {
+async fn append(
+    storage: &OpenDalStorage,
+    root: &str,
+    table: &str,
+    path: &str,
+    requested: Version,
+) -> Result<()> {
+    let format = match requested {
+        Version::V2 => FormatVersion::V2,
+        Version::V3 => FormatVersion::V3,
+    };
     let (schema, file) = read_data_file(storage, root, path).await?;
     let dir = format!("{table}/metadata");
     let hint = format!("{dir}/version-hint.text");
@@ -178,7 +199,7 @@ async fn append(storage: &OpenDalStorage, root: &str, table: &str, path: &str) -
                 PartitionSpec::unpartition_spec(),
                 SortOrder::unsorted_order(),
                 location.clone(),
-                FormatVersion::V2,
+                format,
                 Default::default(),
             )
             .map_err(failure)?
@@ -190,11 +211,11 @@ async fn append(storage: &OpenDalStorage, root: &str, table: &str, path: &str) -
     };
     ensure!(
         metadata.location() == location
-            && metadata.format_version() == FormatVersion::V2
+            && metadata.format_version() == format
             && metadata.default_partition_spec().is_unpartitioned()
             && metadata.current_schema().as_struct() == schema.as_struct(),
         IcebergSnafu {
-            reason: format!("incompatible table, schema or field IDs for {table}")
+            reason: format!("incompatible table version, schema or field IDs for {table}")
         }
     );
     let snapshot = write_manifests(storage, root, &dir, &metadata, file).await?;
@@ -278,24 +299,30 @@ async fn write_manifests(
     let output = io
         .new_output(format!("{root}/{manifest}"))
         .map_err(failure)?;
-    let mut writer = ManifestWriterBuilder::new(
+    let builder = ManifestWriterBuilder::new(
         output,
         Some(id),
         metadata.current_schema().clone(),
         metadata.default_partition_spec().as_ref().clone(),
-    )
-    .build_v2_data();
+    );
+    let v3 = metadata.format_version() == FormatVersion::V3;
+    let rows = file.record_count();
+    let mut writer = if v3 {
+        builder.build_v3_data()
+    } else {
+        builder.build_v2_data()
+    };
     writer.add_file(file, sequence).map_err(failure)?;
     let entry = writer.write_manifest_file().await.map_err(failure)?;
     let list = format!("{dir}/snap-{id}.avro");
     let location = format!("{root}/{list}");
     let output = io.new_output(&location).map_err(failure)?;
-    let mut writer = ManifestListWriter::v2(
-        output.writer().await.map_err(failure)?,
-        id,
-        parent,
-        sequence,
-    );
+    let output = output.writer().await.map_err(failure)?;
+    let mut writer = if v3 {
+        ManifestListWriter::v3(output, id, parent, sequence, Some(metadata.next_row_id()))
+    } else {
+        ManifestListWriter::v2(output, id, parent, sequence)
+    };
     writer
         .add_manifests(std::iter::once(entry))
         .map_err(failure)?;
@@ -307,7 +334,8 @@ async fn write_manifests(
             .filter(|s| !s.contains('/'))
             .ok_or_else(|| failure("invalid previous manifest list path"))?;
         let bytes = storage.read_file(&format!("{dir}/{name}")).await?;
-        let old = ManifestList::parse_with_version(&bytes, FormatVersion::V2).map_err(failure)?;
+        let old =
+            ManifestList::parse_with_version(&bytes, metadata.format_version()).map_err(failure)?;
         writer
             .add_manifests(old.consume_entries().into_iter())
             .map_err(failure)?;
@@ -322,7 +350,7 @@ async fn write_manifests(
             .map_err(failure)?;
         storage.write_file(path, bytes.to_vec()).await?;
     }
-    Ok(Snapshot::builder()
+    let snapshot = Snapshot::builder()
         .with_snapshot_id(id)
         .with_parent_snapshot_id(parent)
         .with_sequence_number(sequence)
@@ -332,8 +360,14 @@ async fn write_manifests(
         .with_summary(Summary {
             operation: Operation::Append,
             additional_properties: Default::default(),
-        })
-        .build())
+        });
+    Ok(if v3 {
+        snapshot
+            .with_row_range(metadata.next_row_id(), rows)
+            .build()
+    } else {
+        snapshot.build()
+    })
 }
 
 fn failure(reason: impl Display) -> Error {
@@ -368,6 +402,11 @@ mod tests {
 
     #[tokio::test]
     async fn append_reloads_table_and_reuses_previous_manifest() {
+        check_append(Version::V2).await;
+        check_append(Version::V3).await;
+    }
+
+    async fn check_append(version: Version) {
         let dir = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(dir.path()).unwrap();
         let root = url.as_str().trim_end_matches('/');
@@ -376,7 +415,7 @@ mod tests {
         for day in 1..=2 {
             let file = format!("day{day}.parquet");
             storage.write_file(&file, parquet(1)).await.unwrap();
-            append(&storage, root, table, &file).await.unwrap();
+            append(&storage, root, table, &file, version).await.unwrap();
         }
         let read = |n| async move {
             let storage = OpenDalStorage::from_file_uri(root).unwrap();
@@ -404,12 +443,30 @@ mod tests {
                 .trim_start_matches('/');
             ManifestList::parse_with_version(
                 &storage.read_file(path).await.unwrap(),
-                FormatVersion::V2,
+                meta.format_version(),
             )
             .unwrap()
         };
+        let other = match version {
+            Version::V2 => Version::V3,
+            Version::V3 => Version::V2,
+        };
+        assert!(
+            append(&storage, root, table, "day1.parquet", other)
+                .await
+                .is_err()
+        );
+        if matches!(version, Version::V3) {
+            assert_eq!(first.current_snapshot().unwrap().row_range(), Some((0, 2)));
+            assert_eq!(second.current_snapshot().unwrap().row_range(), Some((2, 2)));
+            assert_eq!(second.next_row_id(), 4);
+        }
         let old = manifests(first).await;
         let new = manifests(second).await;
+        if matches!(version, Version::V3) {
+            assert_eq!(new.entries()[0].first_row_id, Some(2));
+            assert_eq!(new.entries()[1].first_row_id, Some(0));
+        }
         assert_eq!(old.entries().len(), 1);
         assert_eq!(new.entries().len(), 2);
         assert_eq!(
@@ -417,7 +474,11 @@ mod tests {
             new.entries()[1].manifest_path
         );
         storage.write_file("bad.parquet", parquet(2)).await.unwrap();
-        assert!(append(&storage, root, table, "bad.parquet").await.is_err());
+        assert!(
+            append(&storage, root, table, "bad.parquet", version)
+                .await
+                .is_err()
+        );
         assert_eq!(
             storage
                 .read_text("public/cpu/metadata/version-hint.text")
